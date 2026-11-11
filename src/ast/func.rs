@@ -10,7 +10,7 @@ pub enum CompUnitItem {
 
 #[derive(Debug)]
 pub struct CompUnit {
-    pub items: Vec<CompUnitItem>
+    pub items: Vec<CompUnitItem>,
 }
 
 #[derive(Debug, Clone)]

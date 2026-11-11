@@ -1,7 +1,6 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Register {
     X0, //恒为0的寄存器
-    X1, //返回地址
     T0,
     T1,
     T2,
@@ -18,7 +17,7 @@ pub enum Register {
     A6,
     A7,
     SP, //栈指针
-    RA,
+    RA, // 返回地址
 }
 
 #[derive(Debug)]
@@ -53,7 +52,6 @@ impl std::fmt::Display for Register {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Self::X0 => "x0",
-            Self::X1 => "x1",
             Self::T0 => "t0",
             Self::T1 => "t1",
             Self::T2 => "t2",
@@ -86,7 +84,7 @@ impl Register {
         Self::T5,
         Self::T6,
     ];
-    pub fn is_temp(self: &Self) -> bool {
+    pub fn is_temp(&self) -> bool {
         Self::TEMP_REGISTER.contains(self)
     }
 
@@ -101,7 +99,7 @@ impl Register {
         Self::A7,
     ];
 
-    pub fn which_to_reuse(self: &Self, other: &Self) -> Self {
+    pub fn which_to_reuse(&self, other: &Self) -> Self {
         if !self.is_temp() { *other } else { *self }
     }
 }
@@ -132,7 +130,8 @@ impl std::fmt::Display for Inst {
             Self::J(label) => format!("  j {label}"),
             Self::Call(label) => format!("  call {label}"),
             Self::Ret => "  ret".to_string(),
-        };
+        } + "\n";
+
         f.write_str(&s)
     }
 }

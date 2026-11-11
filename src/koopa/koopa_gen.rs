@@ -1,11 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::ast::{
-    aexp::{ABinaryOp, AExp, UnAryOp}, decl::{Asgn, Decl}, func::{Block, BlockItem, CompUnit, CompUnitItem, FuncDef, Stmt},
+    aexp::{ABinaryOp, AExp, UnAryOp},
+    decl::{Asgn, Decl},
+    func::{Block, BlockItem, CompUnit, CompUnitItem, FuncDef, Stmt},
 };
 use crate::{add_bb, add_value, new_bb, new_value};
 use koopa::ir::{
-    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, Value, ValueKind, builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder}
+    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, Value, ValueKind,
+    builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder},
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +36,12 @@ pub struct KoopaGenerator {
     global_var_map: HashMap<String, Symbol>,
 }
 
+impl Default for KoopaGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KoopaGenerator {
     pub fn new() -> Self {
         Self {
@@ -43,11 +52,13 @@ impl KoopaGenerator {
         }
     }
 
-    fn calcul_bef_compile(self: &Self, aexp: AExp) -> i32 {
+    fn calcul_bef_compile(&self, aexp: AExp) -> i32 {
         match aexp {
             AExp::ANum(num) => num,
             AExp::AVal(ident) => {
-                let symbol = self.find_symbol(&ident).or_else(|| self.global_var_map.get(&ident));
+                let symbol = self
+                    .find_symbol(&ident)
+                    .or_else(|| self.global_var_map.get(&ident));
                 if let Some(Symbol::Const(num)) = symbol {
                     *num
                 } else {
@@ -59,7 +70,13 @@ impl KoopaGenerator {
                 match op {
                     UnAryOp::Plus => num,
                     UnAryOp::Minus => -num,
-                    UnAryOp::Not => if num == 0 { 1 } else { 0 },
+                    UnAryOp::Not => {
+                        if num == 0 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
                 }
             }
             AExp::ABinary(op, lhs, rhs) => {
@@ -88,7 +105,7 @@ impl KoopaGenerator {
     }
 
     fn aexp_to_koopa_insts(
-        self: &mut Self,
+        &mut self,
         function_data: &mut FunctionData,
         bb: BasicBlock,
         aexp: AExp,
@@ -134,7 +151,8 @@ impl KoopaGenerator {
                         let false_bb =
                             new_bb!(function_data).basic_block(Some(self.make_block_name()));
                         let cond = new_value!(function_data).binary(BinaryOp::Eq, lhs, zero);
-                        let branch = new_value!(function_data).branch(cond, both_true_and_end_bb, false_bb);
+                        let branch =
+                            new_value!(function_data).branch(cond, both_true_and_end_bb, false_bb);
                         let _ = add_bb!(function_data, both_true_and_end_bb);
                         let _ = add_bb!(function_data, false_bb);
                         let _ = add_value!(function_data, lhs_bb, cond);
@@ -240,14 +258,11 @@ impl KoopaGenerator {
             .bbs()
             .node(bb)
             .and_then(|node| node.insts().back_key().copied())
-            .map(|val| match function_data.dfg().value(val).kind() {
-                ValueKind::Return(_) | ValueKind::Jump(_) | ValueKind::Branch(_) => true,
-                _ => false,
-            })
+            .map(|val| matches!(function_data.dfg().value(val).kind(), ValueKind::Return(_) | ValueKind::Jump(_) | ValueKind::Branch(_)))
             .unwrap_or(false)
     }
 
-    fn find_symbol(self: &Self, key: &String) -> Option<&Symbol> {
+    fn find_symbol(&self, key: &String) -> Option<&Symbol> {
         self.symbol_maps
             .iter()
             .find_map(|symbol_map| symbol_map.get(key))
@@ -255,17 +270,17 @@ impl KoopaGenerator {
     }
 
     // fn只存在全局的,也就是back
-    fn find_fn(self: &Self, key: String) -> Option<&Function> {
+    fn find_fn(&self, key: String) -> Option<&Function> {
         self.func_map.get(&key)
     }
 
-    fn make_block_name(self: &mut Self) -> String {
+    fn make_block_name(&mut self) -> String {
         self.block_name += 1;
         format!("%block{}", self.block_name)
     }
 
     fn handle_block(
-        self: &mut Self,
+        &mut self,
         block: Block,
         function_data: &mut FunctionData,
         mut bb: BasicBlock,
@@ -274,9 +289,9 @@ impl KoopaGenerator {
         if block.items.is_empty() {
             let ret = new_value!(function_data).ret(None);
             let _ = add_value!(function_data, bb, ret);
-            return bb
+            return bb;
         }
-        
+
         let func_map = HashMap::from_iter(function_data.params().iter().map(|var| {
             let var_name = function_data
                 .dfg()
@@ -499,7 +514,7 @@ impl KoopaGenerator {
         bb
     }
 
-    pub fn build_program_from_compunit(mut self: Self, comp_unit: CompUnit) -> Program {
+    pub fn build_program_from_compunit(mut self, comp_unit: CompUnit) -> Program {
         let mut program = Program::new();
         let comp_unit_items = comp_unit.items;
 
@@ -508,23 +523,38 @@ impl KoopaGenerator {
             let func_decl = program.new_func_decl(format!("@{func_name}"), vec![], Type::get_i32());
             self.func_map.insert(func_name.to_owned(), func_decl);
         }
-        for func_name in ["getarray"] {
-            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_pointer(Type::get_i32())], Type::get_i32());
+        {
+            let func_name = "getarray";
+            let func_decl = program.new_func_decl(
+                format!("@{func_name}"),
+                vec![Type::get_pointer(Type::get_i32())],
+                Type::get_i32(),
+            );
             self.func_map.insert(func_name.to_owned(), func_decl);
         }
         for func_name in ["putint", "putch"] {
-            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_i32()], Type::get_unit());
+            let func_decl = program.new_func_decl(
+                format!("@{func_name}"),
+                vec![Type::get_i32()],
+                Type::get_unit(),
+            );
             self.func_map.insert(func_name.to_owned(), func_decl);
         }
-        for func_name in ["putarray"] {
-            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_i32(), Type::get_pointer(Type::get_i32())], Type::get_unit());
+        {
+            let func_name = "putarray";
+            let func_decl = program.new_func_decl(
+                format!("@{func_name}"),
+                vec![Type::get_i32(), Type::get_pointer(Type::get_i32())],
+                Type::get_unit(),
+            );
             self.func_map.insert(func_name.to_owned(), func_decl);
         }
         for func_name in ["starttime", "stoptime"] {
-            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![], Type::get_unit());
+            let func_decl =
+                program.new_func_decl(format!("@{func_name}"), vec![], Type::get_unit());
             self.func_map.insert(func_name.to_owned(), func_decl);
         }
-        
+
         let _ = comp_unit_items
             .iter()
             .filter_map(|item| {
@@ -539,7 +569,7 @@ impl KoopaGenerator {
                     Decl::Const(_, asgns) => {
                         for Asgn { ident, val } in asgns {
                             let const_val = self.calcul_bef_compile(val.clone());
-                        
+
                             let symbol = Symbol::Const(const_val);
                             self.global_var_map.insert(ident.clone(), symbol);
                         }
@@ -550,7 +580,8 @@ impl KoopaGenerator {
                             let num = self.calcul_bef_compile(val.clone());
                             let val = program.new_value().integer(num);
                             let alloc = program.new_value().global_alloc(val);
-                            self.global_var_map.insert(ident.clone(), Symbol::Var(alloc));
+                            self.global_var_map
+                                .insert(ident.clone(), Symbol::Var(alloc));
                             program.set_value_name(alloc, Some(format!("@{ident}")));
                         }
                     }
@@ -558,15 +589,14 @@ impl KoopaGenerator {
                         for ident in idents {
                             let zero_init = program.new_value().zero_init(tp.clone().into());
                             let alloc = program.new_value().global_alloc(zero_init);
-                            self.global_var_map.insert(ident.clone(), Symbol::Var(alloc));
+                            self.global_var_map
+                                .insert(ident.clone(), Symbol::Var(alloc));
                             program.set_value_name(alloc, Some(format!("@{ident}")));
                         }
                     }
                 }
             })
-            .collect::<Vec<_>>()
-        ;
-    
+            .collect::<Vec<_>>();
 
         // 首先要先声明下函数,不然直接处理找不到
         let func_refs = comp_unit_items
