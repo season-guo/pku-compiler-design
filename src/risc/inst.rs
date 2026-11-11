@@ -10,7 +10,15 @@ pub enum Register {
     T5,
     T6, //临时寄存器
     A0, //函数返回值
+    A1,
+    A2,
+    A3,
+    A4,
+    A5,
+    A6,
+    A7,
     SP, //栈指针
+    RA,
 }
 
 #[derive(Debug)]
@@ -35,7 +43,9 @@ pub enum Inst {
     Sw(Register, Register, i32),
     Addi(Register, Register, i32),
     BNez(Register, String),
+    La(Register, String),
     J(String),
+    Call(String),
     Ret,
 }
 
@@ -52,7 +62,15 @@ impl std::fmt::Display for Register {
             Self::T5 => "t5",
             Self::T6 => "t6",
             Self::A0 => "a0",
+            Self::A1 => "a1",
+            Self::A2 => "a2",
+            Self::A3 => "a3",
+            Self::A4 => "a4",
+            Self::A5 => "a5",
+            Self::A6 => "a6",
+            Self::A7 => "a7",
             Self::SP => "sp",
+            Self::RA => "ra",
         };
         f.write_str(s)
     }
@@ -71,6 +89,17 @@ impl Register {
     pub fn is_temp(self: &Self) -> bool {
         Self::TEMP_REGISTER.contains(self)
     }
+
+    pub const ARG_REGISTER: [Self; 8] = [
+        Self::A0,
+        Self::A1,
+        Self::A2,
+        Self::A3,
+        Self::A4,
+        Self::A5,
+        Self::A6,
+        Self::A7,
+    ];
 
     pub fn which_to_reuse(self: &Self, other: &Self) -> Self {
         if !self.is_temp() { *other } else { *self }
@@ -99,7 +128,9 @@ impl std::fmt::Display for Inst {
             Self::Sw(rs2, rs1, imm) => format!("  sw {rs2}, {imm}({rs1})"),
             Self::Addi(rd, rs, imm) => format!("  addi {rd}, {rs}, {imm}"),
             Self::BNez(rs, label) => format!("  bnez {rs}, {label}"),
+            Self::La(rd, label) => format!("  la {rd}, {label}"),
             Self::J(label) => format!("  j {label}"),
+            Self::Call(label) => format!("  call {label}"),
             Self::Ret => "  ret".to_string(),
         };
         f.write_str(&s)

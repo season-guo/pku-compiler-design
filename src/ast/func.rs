@@ -3,8 +3,14 @@ use crate::ast::decl::{Asgn, Decl};
 use crate::ast::r#type::Type;
 
 #[derive(Debug)]
+pub enum CompUnitItem {
+    FuncDef(FuncDef),
+    Decl(Decl),
+}
+
+#[derive(Debug)]
 pub struct CompUnit {
-    pub func_def: Vec<FuncDef>,
+    pub items: Vec<CompUnitItem>
 }
 
 #[derive(Debug, Clone)]

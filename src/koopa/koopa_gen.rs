@@ -1,19 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::ast::{
-    aexp::{ABinaryOp, AExp, UnAryOp},
-    decl::{Asgn, Decl},
-    func::{Block, BlockItem, CompUnit, FuncDef, Stmt},
+    aexp::{ABinaryOp, AExp, UnAryOp}, decl::{Asgn, Decl}, func::{Block, BlockItem, CompUnit, CompUnitItem, FuncDef, Stmt},
 };
 use crate::{add_bb, add_value, new_bb, new_value};
 use koopa::ir::{
-    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, Value, ValueKind,
-    builder::{BasicBlockBuilder, LocalInstBuilder, ValueBuilder},
+    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, Value, ValueKind, builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder}
 };
 
 #[derive(Debug, Clone)]
 enum Symbol {
-    Const(AExp),
+    Const(i32),
     Var(Value),
     Arg(Value),
 }
@@ -33,6 +30,7 @@ pub struct KoopaGenerator {
     block_name: i32, // 自增id, 用于给 block 起名
     symbol_maps: VecDeque<HashMap<String, Symbol>>,
     func_map: HashMap<String, Function>,
+    global_var_map: HashMap<String, Symbol>,
 }
 
 impl KoopaGenerator {
@@ -41,53 +39,46 @@ impl KoopaGenerator {
             block_name: 0,
             symbol_maps: VecDeque::new(),
             func_map: HashMap::new(),
+            global_var_map: HashMap::new(),
         }
     }
 
-    fn calcul_bef_compile(self: &Self, aexp: AExp) -> AExp {
+    fn calcul_bef_compile(self: &Self, aexp: AExp) -> i32 {
         match aexp {
-            AExp::ANum(num) => AExp::ANum(num),
+            AExp::ANum(num) => num,
             AExp::AVal(ident) => {
-                let symbol = self.find_symbol(ident);
-                if let Some(Symbol::Const(exp)) = symbol {
-                    exp.clone()
+                let symbol = self.find_symbol(&ident).or_else(|| self.global_var_map.get(&ident));
+                if let Some(Symbol::Const(num)) = symbol {
+                    *num
                 } else {
-                    panic!("cacul const encounter a var or no such var");
+                    panic!("cacul const encounter a var or no such var: {ident}");
                 }
             }
             AExp::AUnAry(op, aexp) => {
-                let simpl_aexp = self.calcul_bef_compile(*aexp);
-                if let AExp::ANum(num) = simpl_aexp {
-                    match op {
-                        UnAryOp::Plus => AExp::ANum(num),
-                        UnAryOp::Minus => AExp::ANum(-num),
-                        UnAryOp::Not => AExp::ANum(if num == 0 { 1 } else { 0 }),
-                    }
-                } else {
-                    panic!("decl a const, while it can't be cacul completely");
+                let num = self.calcul_bef_compile(*aexp);
+                match op {
+                    UnAryOp::Plus => num,
+                    UnAryOp::Minus => -num,
+                    UnAryOp::Not => if num == 0 { 1 } else { 0 },
                 }
             }
             AExp::ABinary(op, lhs, rhs) => {
-                let simpl_lhs = self.calcul_bef_compile(*lhs);
-                let simpl_rhs = self.calcul_bef_compile(*rhs);
-                if let (AExp::ANum(lhs), AExp::ANum(rhs)) = (simpl_lhs, simpl_rhs) {
-                    match op {
-                        ABinaryOp::Plus => AExp::ANum(lhs + rhs),
-                        ABinaryOp::Minus => AExp::ANum(lhs - rhs),
-                        ABinaryOp::Mul => AExp::ANum(lhs * rhs),
-                        ABinaryOp::Mod => AExp::ANum(lhs % rhs),
-                        ABinaryOp::Div => AExp::ANum(lhs / rhs),
-                        ABinaryOp::Or => AExp::ANum((lhs != 0 || rhs != 0).into()),
-                        ABinaryOp::And => AExp::ANum((lhs != 0 && rhs != 0).into()),
-                        ABinaryOp::Eq => AExp::ANum((lhs == rhs).into()),
-                        ABinaryOp::Neq => AExp::ANum((lhs != rhs).into()),
-                        ABinaryOp::Lt => AExp::ANum((lhs < rhs).into()),
-                        ABinaryOp::Le => AExp::ANum((lhs <= rhs).into()),
-                        ABinaryOp::Gt => AExp::ANum((lhs > rhs).into()),
-                        ABinaryOp::Ge => AExp::ANum((lhs >= rhs).into()),
-                    }
-                } else {
-                    panic!("decl a const, while it can't be cacul completely");
+                let lhs = self.calcul_bef_compile(*lhs);
+                let rhs = self.calcul_bef_compile(*rhs);
+                match op {
+                    ABinaryOp::Plus => lhs + rhs,
+                    ABinaryOp::Minus => lhs - rhs,
+                    ABinaryOp::Mul => lhs * rhs,
+                    ABinaryOp::Mod => lhs % rhs,
+                    ABinaryOp::Div => lhs / rhs,
+                    ABinaryOp::Or => (lhs != 0 || rhs != 0).into(),
+                    ABinaryOp::And => (lhs != 0 && rhs != 0).into(),
+                    ABinaryOp::Eq => (lhs == rhs).into(),
+                    ABinaryOp::Neq => (lhs != rhs).into(),
+                    ABinaryOp::Lt => (lhs < rhs).into(),
+                    ABinaryOp::Le => (lhs <= rhs).into(),
+                    ABinaryOp::Gt => (lhs > rhs).into(),
+                    ABinaryOp::Ge => (lhs >= rhs).into(),
                 }
             }
             AExp::AFunc(_, _) => {
@@ -123,8 +114,7 @@ impl KoopaGenerator {
                 }
             }
             AExp::ABinary(op, lhs, rhs) => {
-                let (lhs, bb) = self.aexp_to_koopa_insts(function_data, bb, *lhs);
-                let (rhs, bb) = self.aexp_to_koopa_insts(function_data, bb, *rhs);
+                let (lhs, lhs_bb) = self.aexp_to_koopa_insts(function_data, bb, *lhs);
                 let bin_op = match op {
                     ABinaryOp::Plus => BinaryOp::Add,
                     ABinaryOp::Minus => BinaryOp::Sub,
@@ -136,36 +126,35 @@ impl KoopaGenerator {
 
                         let result_alloc = new_value!(function_data).alloc(Type::get_i32());
                         let store_result = new_value!(function_data).store(zero, result_alloc);
-                        let _ = add_value!(function_data, bb, result_alloc);
-                        let _ = add_value!(function_data, bb, store_result);
+                        let _ = add_value!(function_data, lhs_bb, result_alloc);
+                        let _ = add_value!(function_data, lhs_bb, store_result);
 
-                        let cond = new_value!(function_data).binary(BinaryOp::Eq, lhs, zero);
-                        let true_bb =
+                        let both_true_and_end_bb =
                             new_bb!(function_data).basic_block(Some(self.make_block_name()));
                         let false_bb =
                             new_bb!(function_data).basic_block(Some(self.make_block_name()));
-                        let end_bb =
-                            new_bb!(function_data).basic_block(Some(self.make_block_name()));
-                        let branch = new_value!(function_data).branch(cond, true_bb, false_bb);
+                        let cond = new_value!(function_data).binary(BinaryOp::Eq, lhs, zero);
+                        let branch = new_value!(function_data).branch(cond, both_true_and_end_bb, false_bb);
+                        let _ = add_bb!(function_data, both_true_and_end_bb);
+                        let _ = add_bb!(function_data, false_bb);
+                        let _ = add_value!(function_data, lhs_bb, cond);
+                        let _ = add_value!(function_data, lhs_bb, branch);
+
+                        let (rhs, rhs_bb) = self.aexp_to_koopa_insts(function_data, false_bb, *rhs);
                         let false_val =
                             new_value!(function_data).binary(BinaryOp::NotEq, rhs, zero);
                         let store_result_if_false =
                             new_value!(function_data).store(false_val, result_alloc);
                         let load_result = new_value!(function_data).load(result_alloc);
-                        let _ = add_bb!(function_data, true_bb);
-                        let _ = add_bb!(function_data, false_bb);
-                        let _ = add_bb!(function_data, end_bb);
-                        let _ = add_value!(function_data, bb, cond);
-                        let _ = add_value!(function_data, bb, branch);
-                        let _ = add_value!(function_data, end_bb, load_result);
-                        let _ = add_value!(function_data, false_bb, false_val);
-                        let _ = add_value!(function_data, false_bb, store_result_if_false);
+                        let _ = add_value!(function_data, both_true_and_end_bb, load_result);
+                        let _ = add_value!(function_data, rhs_bb, false_val);
+                        let _ = add_value!(function_data, rhs_bb, store_result_if_false);
 
-                        let jump_val = new_value!(function_data).jump(end_bb);
-                        let _ = add_value!(function_data, true_bb, jump_val);
+                        let jump_val = new_value!(function_data).jump(both_true_and_end_bb);
+                        let _ = add_value!(function_data, rhs_bb, jump_val);
                         let _ = add_value!(function_data, false_bb, jump_val);
 
-                        return (load_result, end_bb);
+                        return (load_result, both_true_and_end_bb);
                     }
                     ABinaryOp::Or => {
                         let zero = new_value!(function_data).integer(0);
@@ -174,8 +163,8 @@ impl KoopaGenerator {
                         let result_val = new_value!(function_data).integer(1);
                         let store_result =
                             new_value!(function_data).store(result_val, result_alloc);
-                        let _ = add_value!(function_data, bb, result_alloc);
-                        let _ = add_value!(function_data, bb, store_result);
+                        let _ = add_value!(function_data, lhs_bb, result_alloc);
+                        let _ = add_value!(function_data, lhs_bb, store_result);
 
                         let cond = new_value!(function_data).binary(BinaryOp::Eq, lhs, zero);
                         let true_bb =
@@ -184,20 +173,22 @@ impl KoopaGenerator {
                             new_bb!(function_data).basic_block(Some(self.make_block_name()));
                         let branch =
                             new_value!(function_data).branch(cond, true_bb, both_false_end_bb);
+                        let _ = add_bb!(function_data, true_bb);
+                        let _ = add_bb!(function_data, both_false_end_bb);
+                        let _ = add_value!(function_data, lhs_bb, cond);
+                        let _ = add_value!(function_data, lhs_bb, branch);
+
+                        let (rhs, rhs_bb) = self.aexp_to_koopa_insts(function_data, true_bb, *rhs);
                         let true_val = new_value!(function_data).binary(BinaryOp::NotEq, rhs, zero);
                         let store_result_if_true =
                             new_value!(function_data).store(true_val, result_alloc);
                         let load_result = new_value!(function_data).load(result_alloc);
-                        let _ = add_bb!(function_data, true_bb);
-                        let _ = add_bb!(function_data, both_false_end_bb);
-                        let _ = add_value!(function_data, bb, cond);
-                        let _ = add_value!(function_data, bb, branch);
                         let _ = add_value!(function_data, both_false_end_bb, load_result);
-                        let _ = add_value!(function_data, true_bb, true_val);
-                        let _ = add_value!(function_data, true_bb, store_result_if_true);
+                        let _ = add_value!(function_data, rhs_bb, true_val);
+                        let _ = add_value!(function_data, rhs_bb, store_result_if_true);
 
                         let jump_val = new_value!(function_data).jump(both_false_end_bb);
-                        let _ = add_value!(function_data, true_bb, jump_val);
+                        let _ = add_value!(function_data, rhs_bb, jump_val);
 
                         return (load_result, both_false_end_bb);
                     }
@@ -209,13 +200,14 @@ impl KoopaGenerator {
                     ABinaryOp::Ge => BinaryOp::Ge,
                 };
 
+                let (rhs, bb) = self.aexp_to_koopa_insts(function_data, lhs_bb, *rhs);
                 let expr = new_value!(function_data).binary(bin_op, lhs, rhs);
                 let _ = add_value!(function_data, bb, expr);
                 (expr, bb)
             }
-            AExp::AVal(ident) => match self.find_symbol(ident.clone()) {
-                Some(Symbol::Const(exp)) => {
-                    self.aexp_to_koopa_insts(function_data, bb, exp.clone())
+            AExp::AVal(ident) => match self.find_symbol(&ident) {
+                Some(Symbol::Const(num)) => {
+                    self.aexp_to_koopa_insts(function_data, bb, AExp::ANum(*num))
                 }
                 Some(Symbol::Var(val)) => {
                     let expr = new_value!(function_data).load(*val);
@@ -231,7 +223,7 @@ impl KoopaGenerator {
                 let mut args = vec![];
                 for param in params {
                     let param_val;
-                    (param_val, last_bb) = self.aexp_to_koopa_insts(function_data, bb, param);
+                    (param_val, last_bb) = self.aexp_to_koopa_insts(function_data, last_bb, param);
                     args.push(param_val);
                 }
                 let call_func = new_value!(function_data).call(func, args);
@@ -255,10 +247,11 @@ impl KoopaGenerator {
             .unwrap_or(false)
     }
 
-    fn find_symbol(self: &Self, key: String) -> Option<&Symbol> {
+    fn find_symbol(self: &Self, key: &String) -> Option<&Symbol> {
         self.symbol_maps
             .iter()
-            .find_map(|symbol_map| symbol_map.get(&key))
+            .find_map(|symbol_map| symbol_map.get(key))
+            .or_else(|| self.global_var_map.get(key))
     }
 
     // fn只存在全局的,也就是back
@@ -352,7 +345,7 @@ impl KoopaGenerator {
                     let _ = add_value!(function_data, bb, ret);
                 }
                 BlockItem::Stmt(Stmt::Asgn(Asgn { ident, val })) => {
-                    let var = self.find_symbol(ident).unwrap().clone();
+                    let var = self.find_symbol(&ident).unwrap().clone();
                     if let Symbol::Var(var) = var {
                         let aexp_val;
                         (aexp_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val.clone());
@@ -361,8 +354,10 @@ impl KoopaGenerator {
                         let _ = add_value!(function_data, bb, store);
                     }
                 }
-                BlockItem::Stmt(Stmt::Exp(_exp)) => {
-                    // 啥都不做，目前表达式没有副作用
+                BlockItem::Stmt(Stmt::Exp(exp)) => {
+                    if let Some(exp) = exp {
+                        bb = self.aexp_to_koopa_insts(function_data, bb, exp).1;
+                    }
                 }
                 BlockItem::Stmt(Stmt::If(cond, true_branch, false_branch)) => {
                     if let Stmt::Exp(None) = *true_branch {
@@ -506,11 +501,83 @@ impl KoopaGenerator {
 
     pub fn build_program_from_compunit(mut self: Self, comp_unit: CompUnit) -> Program {
         let mut program = Program::new();
-        let func_defs = comp_unit.func_def;
+        let comp_unit_items = comp_unit.items;
+
+        // 预先声明库函数，垃圾活
+        for func_name in ["getint", "getch"] {
+            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![], Type::get_i32());
+            self.func_map.insert(func_name.to_owned(), func_decl);
+        }
+        for func_name in ["getarray"] {
+            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_pointer(Type::get_i32())], Type::get_i32());
+            self.func_map.insert(func_name.to_owned(), func_decl);
+        }
+        for func_name in ["putint", "putch"] {
+            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_i32()], Type::get_unit());
+            self.func_map.insert(func_name.to_owned(), func_decl);
+        }
+        for func_name in ["putarray"] {
+            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![Type::get_i32(), Type::get_pointer(Type::get_i32())], Type::get_unit());
+            self.func_map.insert(func_name.to_owned(), func_decl);
+        }
+        for func_name in ["starttime", "stoptime"] {
+            let func_decl = program.new_func_decl(format!("@{func_name}"), vec![], Type::get_unit());
+            self.func_map.insert(func_name.to_owned(), func_decl);
+        }
+        
+        let _ = comp_unit_items
+            .iter()
+            .filter_map(|item| {
+                if let CompUnitItem::Decl(decl) = item {
+                    Some(decl)
+                } else {
+                    None
+                }
+            })
+            .map(|decl| {
+                match decl {
+                    Decl::Const(_, asgns) => {
+                        for Asgn { ident, val } in asgns {
+                            let const_val = self.calcul_bef_compile(val.clone());
+                        
+                            let symbol = Symbol::Const(const_val);
+                            self.global_var_map.insert(ident.clone(), symbol);
+                        }
+                    }
+                    Decl::Var(_, asgns) => {
+                        for Asgn { ident, val } in asgns {
+                            // 暂时不知道这玩意具体有啥，先假设能calcul然后塞成integer
+                            let num = self.calcul_bef_compile(val.clone());
+                            let val = program.new_value().integer(num);
+                            let alloc = program.new_value().global_alloc(val);
+                            self.global_var_map.insert(ident.clone(), Symbol::Var(alloc));
+                            program.set_value_name(alloc, Some(format!("@{ident}")));
+                        }
+                    }
+                    Decl::UnInitVar(tp, idents) => {
+                        for ident in idents {
+                            let zero_init = program.new_value().zero_init(tp.clone().into());
+                            let alloc = program.new_value().global_alloc(zero_init);
+                            self.global_var_map.insert(ident.clone(), Symbol::Var(alloc));
+                            program.set_value_name(alloc, Some(format!("@{ident}")));
+                        }
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+        ;
+    
 
         // 首先要先声明下函数,不然直接处理找不到
-        let func_refs = func_defs
+        let func_refs = comp_unit_items
             .into_iter()
+            .filter_map(|item| {
+                if let CompUnitItem::FuncDef(func_def) = item {
+                    Some(func_def)
+                } else {
+                    None
+                }
+            })
             .map(
                 |FuncDef {
                      ident,
@@ -542,7 +609,12 @@ impl KoopaGenerator {
                 while_end_jump_tar: None,
                 while_break_jump_tar: None,
             };
-            self.handle_block(block.clone(), program.func_mut(func), entry, &ctx);
+            let func_data = program.func_mut(func);
+            let bb = self.handle_block(block.clone(), func_data, entry, &ctx);
+            if !Self::is_terminated(func_data, &bb) {
+                let ret = new_value!(func_data).ret(None);
+                let _ = add_value!(func_data, bb, ret);
+            }
         }
         program
     }
@@ -563,7 +635,7 @@ mod tests {
 
     #[test]
     fn aexp_sysy_2_koopa() {
-        let input = read_to_string("test/lv8/func.c").unwrap();
+        let input = read_to_string("test/lv8/10_complex.c").unwrap();
         let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
         let builder = crate::koopa::koopa_gen::KoopaGenerator::new();
         let mode = Mode::Koopa;
