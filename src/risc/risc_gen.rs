@@ -283,6 +283,20 @@ impl RiscVGenerator {
         Inst::Sw(rg, Register::SP, stack_offset)
     }
 
+    /// 栈槽里存的是"地址"还是"值本身":
+    /// GEP 结果、指针类型的形参(数组形参)存的都是地址;
+    /// Alloc 的槽是对象存储本身, 标量/中间值的槽是值本身.
+    fn slot_holds_addr(function_data: &FunctionData, val: Value) -> bool {
+        let data = function_data.dfg().value(val);
+        match data.kind() {
+            ValueKind::GetElemPtr(_) | ValueKind::GetPtr(_) => true,
+            ValueKind::FuncArgRef(_) | ValueKind::Load(_) => {
+                matches!(data.ty().kind(), TypeKind::Pointer(_))
+            }
+            _ => false,
+        }
+    }
+
     fn koopa_inst_to_risc(
         &mut self,
         ctx: &mut FunctionContext,
@@ -425,8 +439,11 @@ impl RiscVGenerator {
                 if let TypeKind::Pointer(ptr) = alloc_data.ty().kind()
                     && let TypeKind::Array(_, _) = ptr.kind()
                 {
+                    let size = ptr.size() as i32;
                     stack_used = ptr.size();
-                    ctx.stack_map.insert(*val, stack_offset - stack_used as i32);
+                    // 数组块的高端对齐当前栈顶: [stack_offset + 4 - size, stack_offset + 4)
+                    // 调用方随后把 stack_offset 减去 size, 下一个槽正好从数组低端 - 4 开始
+                    ctx.stack_map.insert(*val, stack_offset + 4 - size);
                 }
 
                 vec![]
@@ -434,9 +451,8 @@ impl RiscVGenerator {
             ValueKind::Load(load) => {
                 let src = load.src();
                 let mut insts = if let Some(load_offset) = ctx.stack_map.get(&src) {
-                    let src_data = ctx.function_data.dfg().value(src);
                     let load_to_rg = Inst::Lw(Register::T0, Register::SP, *load_offset);
-                    if let ValueKind::GetElemPtr(_) = src_data.kind() {
+                    if Self::slot_holds_addr(ctx.function_data, src) {
                         let load_again = Inst::Lw(Register::T0, Register::T0, 0);
                         vec![load_to_rg, load_again]
                     } else {
@@ -472,8 +488,7 @@ impl RiscVGenerator {
 
                 let dest = store.dest();
                 let insts = if let Some(offset) = ctx.stack_map.get(&dest) {
-                    let dest_val = ctx.function_data.dfg().value(dest);
-                    if let ValueKind::GetElemPtr(_) = dest_val.kind() {
+                    if Self::slot_holds_addr(ctx.function_data, dest) {
                         // 拿个不会被用的 T5
                         vec![
                             Inst::Lw(Register::T5, Register::SP, *offset),
@@ -564,8 +579,7 @@ impl RiscVGenerator {
 
                 let (mut find_arr_addr, stack_offset) =
                     if let Some(offset) = ctx.stack_map.get(&src) {
-                        let src_data = ctx.function_data.dfg().value(src);
-                        if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
+                        if Self::slot_holds_addr(ctx.function_data, src) {
                             (
                                 vec![
                                     Inst::Addi(Register::T0, Register::SP, *offset),
@@ -627,8 +641,7 @@ impl RiscVGenerator {
 
                 let (mut find_arr_addr, stack_offset) =
                     if let Some(offset) = ctx.stack_map.get(&src) {
-                        let src_data = ctx.function_data.dfg().value(src);
-                        if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
+                        if Self::slot_holds_addr(ctx.function_data, src) {
                             (
                                 vec![
                                     Inst::Addi(Register::T0, Register::SP, *offset),

@@ -23,9 +23,8 @@ enum Symbol {
 /// 一个 block 当前的 context, 有除了 symbol_map 外的足够信息
 #[derive(Debug)]
 struct KoopaBlockContext {
-    /// 如果该 block 是 if或while 产生的, 应该知道在该 block 结束时要跳到哪
-    /// 对于 if, 应当是生成 end_block, 对于 while, 应当是生成的 cond_block
-    if_end_jump_tar: Option<BasicBlock>,
+    /// 如果该 block 是 while 产生的, 应该知道在该 block 结束时要跳到哪
+    /// 对于 while, 应当是生成的 cond_block
     while_end_jump_tar: Option<BasicBlock>,
     /// 当遇到 break 时, 要 jump 到当前 while的 end_block
     while_break_jump_tar: Option<BasicBlock>,
@@ -36,6 +35,8 @@ pub struct KoopaGenerator {
     symbol_maps: VecDeque<HashMap<String, Symbol>>,
     func_map: HashMap<String, Function>,
     global_var_map: HashMap<String, Symbol>,
+    // 当前函数形参的符号: 标量形参已 alloc 到栈上, 数组形参仍是指针(Symbol::Arg)
+    cur_func_params: HashMap<String, Symbol>,
 }
 
 impl Default for KoopaGenerator {
@@ -51,6 +52,7 @@ impl KoopaGenerator {
             symbol_maps: VecDeque::new(),
             func_map: HashMap::new(),
             global_var_map: HashMap::new(),
+            cur_func_params: HashMap::new(),
         }
     }
 
@@ -125,13 +127,13 @@ impl KoopaGenerator {
                         let lhs = new_value!(function_data).integer(0);
                         let val = new_value!(function_data).binary(BinaryOp::Sub, lhs, pre_value);
                         let _ = add_value!(function_data, bb, val);
-                        (pre_value, bb)
+                        (val, bb)
                     }
                     UnAryOp::Not => {
                         let rhs = new_value!(function_data).integer(0);
                         let val = new_value!(function_data).binary(BinaryOp::Eq, pre_value, rhs);
                         let _ = add_value!(function_data, bb, val);
-                        (pre_value, bb)
+                        (val, bb)
                     }
                 }
             }
@@ -545,30 +547,16 @@ impl KoopaGenerator {
         ctx: &KoopaBlockContext,
     ) -> BasicBlock {
         if block.items.is_empty() {
-            let ret = new_value!(function_data).ret(None);
-            let _ = add_value!(function_data, bb, ret);
+            // 空块是 no-op, 不能在这里生成 ret(它可能是嵌套块, 而且 i32 函数不能 ret unit)
             return bb;
         }
 
-        let func_map = HashMap::from_iter(function_data.params().iter().map(|var| {
-            let var_name = function_data
-                .dfg()
-                .value(*var)
-                .name()
-                .clone()
-                .unwrap()
-                .trim_matches(['@', '%'])
-                .to_owned();
-            (var_name, Symbol::Arg(*var))
-        }));
-        self.symbol_maps.push_front(func_map);
-        let mut loc = 0usize;
-        let item_len = block.items.len();
+        // 形参符号在进入函数体前已经准备好(标量形参 alloc 到栈上, 数组形参是指针)
+        self.symbol_maps.push_front(self.cur_func_params.clone());
         for item in block.items {
             if Self::is_terminated(function_data, &bb) {
                 break;
             }
-            loc += 1;
             // 当前基本块已经以 ret/jump/br 结尾, 后面的语句不可达, 直接丢弃
             match item {
                 BlockItem::Decl(Decl::Const(tp, asgns)) => {
@@ -692,41 +680,33 @@ impl KoopaGenerator {
                     let _ = add_value!(function_data, bb, ret);
                 }
                 BlockItem::Stmt(Stmt::Asgn(Asgn { ident, val, dims })) => {
-                    // 数组赋值右侧只能是 AExp， 不能是 {AExp}
-                    let var = self.find_symbol(&ident).unwrap().clone();
+                    // 数组赋值右侧只能是 AExp, 不能是 {AExp}
+                    let val = match val {
+                        InitVal::Exp(val) => val,
+                        InitVal::List(_) => panic!("asgn an arr with a int"),
+                    };
                     if !dims.is_empty() {
-                        let InitVal::Exp(val) = val else {
-                            panic!("asgn list to a declared arr");
-                        };
-                        if let Symbol::Var(var) = var {
-                            let dim = dims[0].clone();
-                            let dim_val;
-                            (dim_val, bb) = self.aexp_to_koopa_insts(function_data, bb, dim);
-                            let mut get_elem = new_value!(function_data).get_elem_ptr(var, dim_val);
-                            let _ = add_value!(function_data, bb, get_elem);
-                            for dim in dims.into_iter().skip(1) {
-                                let dim_val;
-                                (dim_val, bb) = self.aexp_to_koopa_insts(function_data, bb, dim);
-                                get_elem = new_value!(function_data).get_elem_ptr(var, dim_val);
-                                let _ = add_value!(function_data, bb, get_elem);
-                            }
-
-                            let store_val;
-                            (store_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val);
-                            let store = new_value!(function_data).store(store_val, get_elem);
-                            let _ = add_value!(function_data, bb, store);
-                        }
+                        // 元素赋值: 和读取共用同一套寻址(支持数组形参和多级下标)
+                        let (ptr, next_bb) =
+                            self.aarr_elem_ptr(function_data, bb, ident, dims);
+                        bb = next_bb;
+                        let store_val;
+                        (store_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val);
+                        let store = new_value!(function_data).store(store_val, ptr);
+                        let _ = add_value!(function_data, bb, store);
                     } else {
-                        let InitVal::Exp(val) = val else {
-                            panic!("asgn list to a int");
-                        };
-                        if let Symbol::Var(var) = var {
-                            let aexp_val;
-                            (aexp_val, bb) =
-                                self.aexp_to_koopa_insts(function_data, bb, val.clone());
-                            let store = new_value!(function_data).store(aexp_val, var);
-
-                            let _ = add_value!(function_data, bb, store);
+                        // 标量赋值: 局部/全局变量
+                        let symbol = self.find_symbol(&ident).unwrap().clone();
+                        match symbol {
+                            Symbol::Var(var) => {
+                                let store_val;
+                                (store_val, bb) =
+                                    self.aexp_to_koopa_insts(function_data, bb, val);
+                                let store = new_value!(function_data).store(store_val, var);
+                                let _ = add_value!(function_data, bb, store);
+                            }
+                            Symbol::Arg(_) => panic!("暂不支持给标量形参赋值: {ident}"),
+                            Symbol::Const(_) => panic!("不能给常量赋值: {ident}"),
                         }
                     }
                 }
@@ -754,22 +734,13 @@ impl KoopaGenerator {
                         .is_some()
                         .then(|| new_bb!(function_data).basic_block(Some(self.make_block_name())));
 
-                    let end_bb = if loc == item_len {
-                        if let Some(prev) = ctx.if_end_jump_tar {
-                            let end_bb =
-                                new_bb!(function_data).basic_block(Some(self.make_block_name()));
-                            let _ = add_bb!(function_data, end_bb);
-                            let jump_prev_end = new_value!(function_data).jump(prev);
-                            let _ = add_value!(function_data, end_bb, jump_prev_end);
-                            end_bb
-                        } else {
-                            bb
-                        }
+                    // 没有 else 时, false 分支直接落到合并块, 合并块必须先建
+                    let fall_through_bb = if else_bb.is_none() {
+                        let b = new_bb!(function_data).basic_block(Some(self.make_block_name()));
+                        let _ = add_bb!(function_data, b);
+                        Some(b)
                     } else {
-                        let end_bb =
-                            new_bb!(function_data).basic_block(Some(self.make_block_name()));
-                        let _ = add_bb!(function_data, end_bb);
-                        end_bb
+                        None
                     };
 
                     let cond_val;
@@ -777,33 +748,11 @@ impl KoopaGenerator {
                     let br_inst = new_value!(function_data).branch(
                         cond_val,
                         then_bb,
-                        else_bb.unwrap_or(end_bb),
+                        else_bb.unwrap_or_else(|| fall_through_bb.unwrap()),
                     );
                     let _ = add_value!(function_data, bb, br_inst);
 
-                    let jump_end = new_value!(function_data).jump(end_bb);
-                    if let Some(else_bb) = else_bb {
-                        let _ = add_bb!(function_data, else_bb);
-                        let else_ctx = KoopaBlockContext {
-                            if_end_jump_tar: Some(end_bb),
-                            while_end_jump_tar: ctx.while_end_jump_tar,
-                            while_break_jump_tar: ctx.while_break_jump_tar,
-                        };
-                        let else_end_bb = self.handle_block(
-                            Block {
-                                items: vec![BlockItem::Stmt(*false_branch.unwrap())],
-                            },
-                            function_data,
-                            else_bb,
-                            &else_ctx,
-                        );
-                        if !Self::is_terminated(function_data, &else_end_bb) {
-                            let _ = add_value!(function_data, else_end_bb, jump_end);
-                        }
-                    }
-
                     let then_ctx = KoopaBlockContext {
-                        if_end_jump_tar: Some(end_bb),
                         while_end_jump_tar: ctx.while_end_jump_tar,
                         while_break_jump_tar: ctx.while_break_jump_tar,
                     };
@@ -815,11 +764,56 @@ impl KoopaGenerator {
                         then_bb,
                         &then_ctx,
                     );
-                    if !Self::is_terminated(function_data, &then_end_bb) {
-                        let _ = add_value!(function_data, then_end_bb, jump_end);
-                    }
 
-                    bb = end_bb;
+                    let else_end_bb = if let Some(else_bb) = else_bb {
+                        let _ = add_bb!(function_data, else_bb);
+                        let else_ctx = KoopaBlockContext {
+                            while_end_jump_tar: ctx.while_end_jump_tar,
+                            while_break_jump_tar: ctx.while_break_jump_tar,
+                        };
+                        Some(self.handle_block(
+                            Block {
+                                items: vec![BlockItem::Stmt(*false_branch.unwrap())],
+                            },
+                            function_data,
+                            else_bb,
+                            &else_ctx,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // 只有存在未终结的分支时才需要合并块
+                    let need_end = !Self::is_terminated(function_data, &then_end_bb)
+                        || else_end_bb
+                            .as_ref()
+                            .is_some_and(|b| !Self::is_terminated(function_data, b));
+                    let end_bb = match fall_through_bb {
+                        Some(b) => Some(b),
+                        None if need_end => {
+                            let b = new_bb!(function_data).basic_block(Some(self.make_block_name()));
+                            let _ = add_bb!(function_data, b);
+                            Some(b)
+                        }
+                        None => None,
+                    };
+
+                    if let Some(end_bb) = end_bb {
+                        if !Self::is_terminated(function_data, &then_end_bb) {
+                            let j = new_value!(function_data).jump(end_bb);
+                            let _ = add_value!(function_data, then_end_bb, j);
+                        }
+                        if let Some(else_end_bb) = else_end_bb {
+                            if !Self::is_terminated(function_data, &else_end_bb) {
+                                let j = new_value!(function_data).jump(end_bb);
+                                let _ = add_value!(function_data, else_end_bb, j);
+                            }
+                        }
+                        bb = end_bb;
+                    } else {
+                        // 两个分支都终结, 后面不可达; 用已终结的块让外层停止
+                        bb = then_end_bb;
+                    }
                 }
                 BlockItem::Stmt(Stmt::While(cond, do_stmt)) => {
                     let cond_bb = new_bb!(function_data).basic_block(Some(self.make_block_name()));
@@ -839,7 +833,6 @@ impl KoopaGenerator {
 
                     bb = end_bb;
                     let while_ctx = KoopaBlockContext {
-                        if_end_jump_tar: ctx.if_end_jump_tar,
                         while_end_jump_tar: Some(cond_bb_clone),
                         while_break_jump_tar: Some(end_bb),
                     };
@@ -1093,14 +1086,54 @@ impl KoopaGenerator {
 
         for (func, entry, block) in func_refs {
             let ctx = KoopaBlockContext {
-                if_end_jump_tar: None,
                 while_end_jump_tar: None,
                 while_break_jump_tar: None,
             };
             let func_data = program.func_mut(func);
+
+            // 准备形参符号: 标量形参 alloc 到栈上并存入初值(允许函数内重新赋值),
+            // 数组形参本身就是指针, 保持 Symbol::Arg
+            let params: Vec<(String, Value, Type)> = func_data
+                .params()
+                .iter()
+                .map(|var| {
+                    let data = func_data.dfg().value(*var);
+                    let name = data
+                        .name()
+                        .clone()
+                        .unwrap()
+                        .trim_matches(['@', '%'])
+                        .to_owned();
+                    (name, *var, data.ty().clone())
+                })
+                .collect();
+            let mut params_map = HashMap::new();
+            for (name, var, ty) in params {
+                let symbol = if matches!(ty.kind(), TypeKind::Pointer(_)) {
+                    Symbol::Arg(var)
+                } else {
+                    let alloc = new_value!(func_data).alloc(ty);
+                    let store = new_value!(func_data).store(var, alloc);
+                    let _ = add_value!(func_data, entry, alloc);
+                    let _ = add_value!(func_data, entry, store);
+                    Symbol::Var(alloc)
+                };
+                params_map.insert(name, symbol);
+            }
+            self.cur_func_params = params_map;
+
             let bb = self.handle_block(block.clone(), func_data, entry, &ctx);
             if !Self::is_terminated(func_data, &bb) {
-                let ret = new_value!(func_data).ret(None);
+                // 函数落到末尾: unit 函数返回空, i32 函数兜底返回 0
+                let ret = match func_data.ty().kind() {
+                    TypeKind::Function(_, ret_ty) if ret_ty.is_unit() => {
+                        new_value!(func_data).ret(None)
+                    }
+                    _ => {
+                        let zero = new_value!(func_data).integer(0);
+                        new_value!(func_data).ret(Some(zero))
+                    }
+                };
                 let _ = add_value!(func_data, bb, ret);
             }
         }
