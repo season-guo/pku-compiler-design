@@ -1,17 +1,16 @@
-use std::{collections::HashMap, fmt::Pointer, io::Write};
+use std::{collections::HashMap, io::Write};
 
 use koopa::ir::{
-    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, TypeKind, Value, ValueKind, entities::ValueData, values::GetElemPtr,
+    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, TypeKind, Value, ValueKind,
+    entities::ValueData,
 };
 
 use crate::risc::inst::{Inst, Register};
 
-
-
 struct FunctionContext<'a> {
     function_data: &'a FunctionData,
     stack_map: HashMap<Value, i32>,
-    value_map: HashMap<Value, Register>
+    value_map: HashMap<Value, Register>,
 }
 
 pub struct RiscVGenerator {
@@ -59,16 +58,13 @@ impl RiscVGenerator {
                 }
             }
             ValueKind::Integer(num) => {
-                res += &format!(
-                    "  .word {}\n",
-                    num.value()
-                );
+                res += &format!("  .word {}\n", num.value());
             }
             ValueKind::ZeroInit(_) => {
                 res += &format!("  .zero {}\n", init_data.ty().size());
             }
             _ => panic!("you mean in global alloc is {:#?}", init_data),
-        } 
+        }
         res
     }
 
@@ -189,13 +185,8 @@ impl RiscVGenerator {
             }
             first = false;
             for (val, _) in node.insts() {
-                let (insts, stack_used) = &self.koopa_inst_to_risc(
-                    &mut ctx,
-                    val,
-                    stack_offset,
-                    &mut false,
-                    space_need,
-                );
+                let (insts, stack_used) =
+                    &self.koopa_inst_to_risc(&mut ctx, val, stack_offset, &mut false, space_need);
                 prefix += &insts
                     .iter()
                     .map(|inst| inst.to_string())
@@ -343,14 +334,20 @@ impl RiscVGenerator {
                 let lhs_data = ctx.function_data.dfg().value(lhs);
                 let rhs = bin.rhs();
                 let rhs_data = ctx.function_data.dfg().value(rhs);
-                let (mut asgn_inst1, rs1) =
-                    self.imm_to_register(&lhs, lhs_data, true, None, &mut ctx.stack_map, &mut ctx.value_map);
+                let (mut asgn_inst1, rs1) = self.imm_to_register(
+                    &lhs,
+                    lhs_data,
+                    true,
+                    None,
+                    &ctx.stack_map,
+                    &mut ctx.value_map,
+                );
                 let (asgn_inst2, rs2) = self.imm_to_register(
                     &rhs,
                     rhs_data,
                     !(rs1 == Register::X0),
                     Some(rs1),
-                    &mut ctx.stack_map,
+                    &ctx.stack_map,
                     &mut ctx.value_map,
                 );
                 let reuse_register = rs1.which_to_reuse(&rs2);
@@ -425,14 +422,15 @@ impl RiscVGenerator {
             }
             ValueKind::Alloc(_) => {
                 let alloc_data = ctx.function_data.dfg().value(*val);
-                if let TypeKind::Pointer(ptr) = alloc_data.ty().kind() {
-                    if let TypeKind::Array(_, _) = ptr.kind() {
-                        stack_used = ptr.size();
-                        ctx.stack_map.insert(*val, stack_offset - stack_used as i32);
-                    }
+                if let TypeKind::Pointer(ptr) = alloc_data.ty().kind()
+                    && let TypeKind::Array(_, _) = ptr.kind()
+                {
+                    stack_used = ptr.size();
+                    ctx.stack_map.insert(*val, stack_offset - stack_used as i32);
                 }
+
                 vec![]
-            },
+            }
             ValueKind::Load(load) => {
                 let src = load.src();
                 let mut insts = if let Some(load_offset) = ctx.stack_map.get(&src) {
@@ -468,7 +466,7 @@ impl RiscVGenerator {
                     store_val_data,
                     false,
                     None,
-                    &mut ctx.stack_map,
+                    &ctx.stack_map,
                     &mut ctx.value_map,
                 );
 
@@ -477,7 +475,10 @@ impl RiscVGenerator {
                     let dest_val = ctx.function_data.dfg().value(dest);
                     if let ValueKind::GetElemPtr(_) = dest_val.kind() {
                         // 拿个不会被用的 T5
-                        vec![Inst::Lw(Register::T5, Register::SP, *offset), Inst::Sw(store_register, Register::T5, 0)]
+                        vec![
+                            Inst::Lw(Register::T5, Register::SP, *offset),
+                            Inst::Sw(store_register, Register::T5, 0),
+                        ]
                     } else {
                         vec![Inst::Sw(store_register, Register::SP, *offset)]
                     }
@@ -506,8 +507,14 @@ impl RiscVGenerator {
                 let cond_data = ctx.function_data.dfg().value(cond);
                 let tb_name = Self::bb_name(ctx.function_data, br.true_bb());
                 let fb_name = Self::bb_name(ctx.function_data, br.false_bb());
-                let (insts, rg) =
-                    self.imm_to_register(&cond, cond_data, false, None, &mut ctx.stack_map, &mut ctx.value_map);
+                let (insts, rg) = self.imm_to_register(
+                    &cond,
+                    cond_data,
+                    false,
+                    None,
+                    &ctx.stack_map,
+                    &mut ctx.value_map,
+                );
                 vec![insts, vec![Inst::BNez(rg, tb_name), Inst::J(fb_name)]]
                     .into_iter()
                     .flatten()
@@ -532,14 +539,10 @@ impl RiscVGenerator {
                         )
                     });
                 insts.extend(args_mv_register_insts);
-                let args_mv_stack_insts = args
-                    .iter()
-                    .skip(8)
-                    .enumerate()
-                    .flat_map(|(idx, val)| {
-                        let val_data = ctx.function_data.dfg().value(*val);
-                        self.arg_to_stack(idx as i32 * 4, val, val_data, &mut ctx.stack_map)
-                    });
+                let args_mv_stack_insts = args.iter().skip(8).enumerate().flat_map(|(idx, val)| {
+                    let val_data = ctx.function_data.dfg().value(*val);
+                    self.arg_to_stack(idx as i32 * 4, val, val_data, &mut ctx.stack_map)
+                });
                 insts.extend(args_mv_stack_insts);
                 insts.push(Inst::Call(
                     self.func_name_map.get(&call.callee()).unwrap().clone(),
@@ -559,20 +562,37 @@ impl RiscVGenerator {
                 let index = gep.index();
                 let index_data = ctx.function_data.dfg().value(index);
 
-                let (mut find_arr_addr, stack_offset) = if let Some(offset) = ctx.stack_map.get(&src) {
-                    let src_data = ctx.function_data.dfg().value(src);
-                    if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
-                        (vec![Inst::Addi(Register::T0, Register::SP, *offset), Inst::Lw(Register::T0, Register::T0, 0)], stack_offset)
+                let (mut find_arr_addr, stack_offset) =
+                    if let Some(offset) = ctx.stack_map.get(&src) {
+                        let src_data = ctx.function_data.dfg().value(src);
+                        if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
+                            (
+                                vec![
+                                    Inst::Addi(Register::T0, Register::SP, *offset),
+                                    Inst::Lw(Register::T0, Register::T0, 0),
+                                ],
+                                stack_offset,
+                            )
+                        } else {
+                            (
+                                vec![Inst::Addi(Register::T0, Register::SP, *offset)],
+                                stack_offset,
+                            )
+                        }
+                    } else if let Some(arr_name) = self.global_var_map.get(&src) {
+                        (vec![Inst::La(Register::T0, arr_name.clone())], stack_offset)
                     } else {
-                        (vec![Inst::Addi(Register::T0, Register::SP, *offset)], stack_offset)
-                    }
-                } else if let Some(arr_name) = self.global_var_map.get(&src) {
-                    (vec![Inst::La(Register::T0, arr_name.clone())], stack_offset)
-                } else {
-                   panic!("to do");
-                };
+                        panic!("to do");
+                    };
 
-                let (mv_index_to_rg, rg) = self.imm_to_register(&index, &index_data, false, Some(Register::T0), &ctx.stack_map, &mut ctx.value_map);
+                let (mv_index_to_rg, rg) = self.imm_to_register(
+                    &index,
+                    index_data,
+                    false,
+                    Some(Register::T0),
+                    &ctx.stack_map,
+                    &mut ctx.value_map,
+                );
                 if rg != Register::T1 {
                     panic!("mv index use not T1 but {rg}");
                 }
@@ -585,12 +605,17 @@ impl RiscVGenerator {
                 };
                 let mv_size_to_rg = Inst::Li(Register::T2, size as i32);
                 let get_elem_offset = Inst::Mul(Register::T1, Register::T1, Register::T2);
-                let find_elem_addr = Inst::Add(Register::T0, Register::T0, Register::T1); 
+                let find_elem_addr = Inst::Add(Register::T0, Register::T0, Register::T1);
 
                 find_arr_addr.extend(mv_index_to_rg);
                 find_arr_addr.extend([mv_size_to_rg, get_elem_offset, find_elem_addr]);
                 // 然后把地址存回去
-                find_arr_addr.push(Self::store_val_to_stack(Register::T0, *val, stack_offset, &mut ctx.stack_map));
+                find_arr_addr.push(Self::store_val_to_stack(
+                    Register::T0,
+                    *val,
+                    stack_offset,
+                    &mut ctx.stack_map,
+                ));
                 stack_used += 4;
                 find_arr_addr
             }
@@ -619,8 +644,8 @@ mod tests {
 
         let input = std::fs::read_to_string("test/lv9/arr.c").unwrap();
         let ast = crate::sysy::CompUnitParser::new().parse(&input).unwrap();
-        let program = crate::koopa::koopa_gen::KoopaGenerator::new()
-            .build_program_from_compunit(ast);
+        let program =
+            crate::koopa::koopa_gen::KoopaGenerator::new().build_program_from_compunit(ast);
 
         // 写到宿主机的 /tmp
         let mut asm = Vec::new();
@@ -638,6 +663,6 @@ mod tests {
             .status()
             .unwrap();
 
-        println!("exit = {:?}", status.code());   // 应该等于 .out 里的值
-}
+        println!("exit = {:?}", status.code()); // 应该等于 .out 里的值
+    }
 }
