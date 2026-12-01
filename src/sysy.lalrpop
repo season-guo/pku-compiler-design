@@ -31,7 +31,18 @@ FuncDef: FuncDef = {
   <func_type: Type> <ident: Ident> "(" ")" <block: Block> => FuncDef {func_type, ident, params: vec![], block},
 }
 
-Param: (Type, String) = <tp: Type> <ident: Ident> => (tp, ident);
+// 函数形参: 标量 / 数组(首维留空, 后续维度是常量表达式)
+// 数组维度里用 0 表示"首维未指定", 例如:
+//   int x        -> (Int, "x", [])
+//   int a[]      -> (Int, "a", [0])
+//   int a[][3]   -> (Int, "a", [0, 3])
+Param: (Type, String, Option<Vec<AExp>>) = {
+  <tp: Type> <ident: Ident> =>
+    (tp, ident, None),
+  <tp: Type> <ident: Ident> "[" "]" <dims: ("[" <AExp> "]")*> => {
+    (tp, ident, Some(dims))
+  },
+};
 
 Type: Type = {
   "int" => Type::Int,

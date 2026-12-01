@@ -9,8 +9,8 @@ use crate::ast::{
 };
 use crate::{add_bb, add_value, new_bb, new_value};
 use koopa::ir::{
-    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, Value, ValueKind,
-    builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder},
+    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, TypeKind, Value, ValueKind,
+    builder::{BasicBlockBuilder, EntityInfoQuerier, GlobalInstBuilder, LocalInstBuilder, ValueBuilder},
 };
 
 #[derive(Debug, Clone)]
@@ -245,8 +245,29 @@ impl KoopaGenerator {
                 let mut last_bb = bb;
                 let mut args = vec![];
                 for param in params {
-                    let param_val;
-                    (param_val, last_bb) = self.aexp_to_koopa_insts(function_data, last_bb, param);
+                    // 左值实参: 数组对象退化成首元素指针, 标量对象 load 成值
+                    let (param_val, next_bb) = match param {
+                        AExp::AVal(name) => {
+                            let symbol = self.find_symbol(&name).cloned();
+                            match symbol {
+                                Some(Symbol::Var(val)) => {
+                                    self.arg_from_addr(function_data, last_bb, val)
+                                }
+                                _ => self.aexp_to_koopa_insts(
+                                    function_data,
+                                    last_bb,
+                                    AExp::AVal(name),
+                                ),
+                            }
+                        }
+                        AExp::AArrElem(ident, indexs) => {
+                            let (ptr, next_bb) =
+                                self.aarr_elem_ptr(function_data, last_bb, ident, indexs);
+                            self.arg_from_addr(function_data, next_bb, ptr)
+                        }
+                        other => self.aexp_to_koopa_insts(function_data, last_bb, other),
+                    };
+                    last_bb = next_bb;
                     args.push(param_val);
                 }
                 let call_func = new_value!(function_data).call(func, args);
@@ -254,27 +275,8 @@ impl KoopaGenerator {
                 (call_func, last_bb)
             }
             AExp::AArrElem(ident, indexs) => {
-                let arr = self
-                    .find_symbol(&ident)
-                    .or_else(|| self.global_var_map.get(&ident))
-                    .cloned()
-                    .unwrap();
-                let Symbol::Var(mut arr) = arr else {
-                    panic!("try get arr from symbol map failed");
-                };
-                let mut last_bb = bb;
-                let mut index_vals = vec![];
-                for index in indexs {
-                    let index_val;
-                    (index_val, last_bb) = self.aexp_to_koopa_insts(function_data, last_bb, index);
-                    index_vals.push(index_val);
-                }
-                for index_val in index_vals {
-                    let get_elem = new_value!(function_data).get_elem_ptr(arr, index_val);
-                    let _ = add_value!(function_data, last_bb, get_elem);
-                    arr = get_elem;
-                }
-                let load = new_value!(function_data).load(arr);
+                let (ptr, last_bb) = self.aarr_elem_ptr(function_data, bb, ident, indexs);
+                let load = new_value!(function_data).load(ptr);
                 let _ = add_value!(function_data, last_bb, load);
                 (load, last_bb)
             }
@@ -302,6 +304,76 @@ impl KoopaGenerator {
             .iter()
             .find_map(|symbol_map| symbol_map.get(key))
             .or_else(|| self.global_var_map.get(key))
+    }
+
+    /// 计算 AArrElem 的地址(不 load).
+    /// 第一个下标: 数组变量用 getelemptr 进入数组, 数组形参本身是指针, 用 getptr 做指针算术;
+    /// 后续下标: 还指向数组就 getelemptr, 已经指向元素就 getptr.
+    fn aarr_elem_ptr(
+        &mut self,
+        function_data: &mut FunctionData,
+        bb: BasicBlock,
+        ident: String,
+        indexs: Vec<AExp>,
+    ) -> (Value, BasicBlock) {
+        let symbol = self
+            .find_symbol(&ident)
+            .cloned()
+            .unwrap_or_else(|| panic!("no such array {ident}"));
+        let (mut arr, base_is_arg, mut last_bb) = match symbol {
+            Symbol::Var(val) => (val, false, bb),
+            Symbol::Arg(val) => (val, true, bb),
+            _ => panic!("try get arr from symbol map failed"),
+        };
+        let mut index_vals = vec![];
+        for index in indexs {
+            let index_val;
+            (index_val, last_bb) = self.aexp_to_koopa_insts(function_data, last_bb, index);
+            index_vals.push(index_val);
+        }
+        for (i, index_val) in index_vals.into_iter().enumerate() {
+            let use_ptr = if i == 0 {
+                base_is_arg
+            } else {
+                let ty = new_value!(function_data).value_type(arr);
+                match ty.kind() {
+                    TypeKind::Pointer(inner) => !matches!(inner.kind(), TypeKind::Array(_, _)),
+                    _ => true,
+                }
+            };
+            let next = if use_ptr {
+                new_value!(function_data).get_ptr(arr, index_val)
+            } else {
+                new_value!(function_data).get_elem_ptr(arr, index_val)
+            };
+            let _ = add_value!(function_data, last_bb, next);
+            arr = next;
+        }
+        (arr, last_bb)
+    }
+
+    /// 左值作为实参: 数组对象退化成首元素指针, 标量对象 load 成值.
+    fn arg_from_addr(
+        &mut self,
+        function_data: &mut FunctionData,
+        bb: BasicBlock,
+        ptr: Value,
+    ) -> (Value, BasicBlock) {
+        let ty = new_value!(function_data).value_type(ptr);
+        let pointee_is_arr = match ty.kind() {
+            TypeKind::Pointer(inner) => matches!(inner.kind(), TypeKind::Array(_, _)),
+            _ => false,
+        };
+        if pointee_is_arr {
+            let zero = new_value!(function_data).integer(0);
+            let gep = new_value!(function_data).get_elem_ptr(ptr, zero);
+            let _ = add_value!(function_data, bb, gep);
+            (gep, bb)
+        } else {
+            let load = new_value!(function_data).load(ptr);
+            let _ = add_value!(function_data, bb, load);
+            (load, bb)
+        }
     }
 
     // fn只存在全局的,也就是back
@@ -996,7 +1068,16 @@ impl KoopaGenerator {
                     let func_name = format!("@{}", ident);
                     let params = params
                         .into_iter()
-                        .map(|(tp, ident)| (Some(format!("@{}", ident)), tp.into()))
+                        .map(|(tp, ident, dims)| {
+                            let tp = if let Some(dims) = dims {
+                                let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim) as usize).collect::<Vec<_>>();
+                                let tp = get_arr_type(tp, &dims).into();
+                                koopa::ir::Type::get_pointer(tp)
+                            } else {
+                                tp.into()
+                            }; 
+                            (Some(format!("@{}", ident)), tp)
+                        })
                         .collect();
                     let func =
                         program.new_func_def_with_param_names(func_name.clone(), params, func_type);

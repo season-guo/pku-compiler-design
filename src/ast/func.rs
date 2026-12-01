@@ -17,7 +17,7 @@ pub struct CompUnit {
 pub struct FuncDef {
     pub func_type: Type,
     pub ident: String,
-    pub params: Vec<(Type, String)>,
+    pub params: Vec<(Type, String, Option<Vec<AExp>>)>,
     pub block: Block,
 }
 

@@ -619,6 +619,69 @@ impl RiscVGenerator {
                 stack_used += 4;
                 find_arr_addr
             }
+
+            ValueKind::GetPtr(get_ptr) => {
+                let src = get_ptr.src();
+                let index = get_ptr.index();
+                let index_data = ctx.function_data.dfg().value(index);
+
+                let (mut find_arr_addr, stack_offset) =
+                    if let Some(offset) = ctx.stack_map.get(&src) {
+                        let src_data = ctx.function_data.dfg().value(src);
+                        if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
+                            (
+                                vec![
+                                    Inst::Addi(Register::T0, Register::SP, *offset),
+                                    Inst::Lw(Register::T0, Register::T0, 0),
+                                ],
+                                stack_offset,
+                            )
+                        } else {
+                            (
+                                vec![Inst::Addi(Register::T0, Register::SP, *offset)],
+                                stack_offset,
+                            )
+                        }
+                    } else if let Some(arr_name) = self.global_var_map.get(&src) {
+                        (vec![Inst::La(Register::T0, arr_name.clone())], stack_offset)
+                    } else {
+                        panic!("to do");
+                    };
+    
+                let (mv_index_to_rg, rg) = self.imm_to_register(
+                    &index,
+                    index_data,
+                    false,
+                    Some(Register::T0),
+                    &ctx.stack_map,
+                    &mut ctx.value_map,
+                );
+                if rg != Register::T1 {
+                    panic!("mv index use not T1 but {rg}");
+                }
+                // 这里假定上面用R1，需要处理，但应该不用急
+                let val_data = ctx.function_data.dfg().value(*val);
+                let size = if let TypeKind::Pointer(ptr) = val_data.ty().kind() {
+                    ptr.size()
+                } else {
+                    val_data.ty().size()
+                };
+                let mv_size_to_rg = Inst::Li(Register::T2, size as i32);
+                let get_elem_offset = Inst::Mul(Register::T1, Register::T1, Register::T2);
+                let find_elem_addr = Inst::Add(Register::T0, Register::T0, Register::T1);
+
+                find_arr_addr.extend(mv_index_to_rg);
+                find_arr_addr.extend([mv_size_to_rg, get_elem_offset, find_elem_addr]);
+                // 然后把地址存回去
+                find_arr_addr.push(Self::store_val_to_stack(
+                    Register::T0,
+                    *val,
+                    stack_offset,
+                    &mut ctx.stack_map,
+                ));
+                stack_used += 4;
+                find_arr_addr
+            }
             _ => unreachable!(),
         };
         (insts, stack_used as i32)
