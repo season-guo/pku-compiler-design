@@ -1,9 +1,11 @@
+use core::panic;
 use std::collections::{HashMap, VecDeque};
 
 use crate::ast::{
     aexp::{ABinaryOp, AExp, UnAryOp},
-    decl::{Asgn, Decl},
+    decl::{Asgn, Decl, InitVal, VarDef},
     func::{Block, BlockItem, CompUnit, CompUnitItem, FuncDef, Stmt},
+    r#type::get_arr_type,
 };
 use crate::{add_bb, add_value, new_bb, new_value};
 use koopa::ir::{
@@ -100,6 +102,9 @@ impl KoopaGenerator {
             }
             AExp::AFunc(_, _) => {
                 panic!("cacul const encounter an func");
+            }
+            AExp::AArrElem(_, _) => {
+                panic!("cacul const encouter an array");
             }
         }
     }
@@ -248,6 +253,26 @@ impl KoopaGenerator {
                 let _ = add_value!(function_data, last_bb, call_func);
                 (call_func, last_bb)
             }
+            AExp::AArrElem(ident, indexs) => {
+                let arr = self.find_symbol(&ident).or_else(|| self.global_var_map.get(&ident)).cloned().unwrap();
+                let Symbol::Var(mut arr) = arr else {
+                    panic!("try get arr from symbol map failed");
+                };
+                let mut last_bb = bb;
+                let mut index_vals = vec![];
+                for index in indexs {
+                    let index_val; (index_val, last_bb) = self.aexp_to_koopa_insts(function_data, last_bb, index);
+                    index_vals.push(index_val);
+                }
+                for index_val in index_vals {
+                    let get_elem = new_value!(function_data).get_elem_ptr(arr, index_val);
+                    let _ = add_value!(function_data, last_bb, get_elem);
+                    arr = get_elem;
+                }
+                let load = new_value!(function_data).load(arr);
+                let _ = add_value!(function_data, last_bb, load);
+                (load, last_bb)
+            }
         }
     }
 
@@ -277,6 +302,142 @@ impl KoopaGenerator {
     fn make_block_name(&mut self) -> String {
         self.block_name += 1;
         format!("%block{}", self.block_name)
+    }
+
+    /// 嵌套不完整数组 -> 1维补0完整数组
+    /// 有个问题是这样我们是否不能更好利用寄存器
+    /// 不过目前 store 全写到栈里也无所谓（寄存器分配我估计我不会写到那）
+    /// 一个可能的想法是变成返回 () -> Value 闭包 Vec
+    /// 或者这里别做完，只填到AExp
+    fn handle_arr(&mut self, function_data: &mut FunctionData, mut bb: BasicBlock, arr: Vec<InitVal>, dims: Vec<usize>, dim_fold: usize) -> (Vec<Value>, BasicBlock) {
+        if dims.is_empty() {
+            return (vec![], bb);
+        }
+
+        let dim_n = *dims.last().unwrap();
+        let new_dims = dims.iter().skip(1).cloned().collect::<Vec<_>>();
+        let mut result = vec![];
+        // matched 实际上并不是目前匹配了多少， 只保证值和匹配的 mod dim_n 一致
+        let mut matched = 0;
+        for val in arr {
+            match val {
+                InitVal::List(list) => {
+                    if matched % dim_n != 0 {
+                        panic!("数组初始化元素不对齐");
+                    }
+                    let mut dim_fold = 1;
+                    for dim_i in new_dims.iter().rev() {
+                        if matched % dim_i != 0 {
+                            matched += dim_fold;
+                            break;
+                        } else {
+                            dim_fold *= dim_i;
+                        }
+                    }
+
+                    let vals; (vals, bb) = self.handle_arr(function_data, bb, list, new_dims.clone(), dim_fold);
+                    result.extend(vals);
+                }
+                InitVal::Exp(exp) => {
+                    matched += 1;
+                    let val; (val, bb) = self.aexp_to_koopa_insts(function_data, bb, exp);
+                    result.push(val);
+                }
+            }
+        }
+
+        if dim_fold < result.len() {
+            panic!("elem_need {dim_fold} is lt result.len {}", result.len());
+        }
+
+        result.extend([new_value!(function_data).integer(0)].repeat(dim_fold - result.len()));
+        (result, bb)
+    }
+
+    fn handle_arr_bef_compile(&self, arr: &Vec<InitVal>, dims: Vec<usize>, dim_fold: usize) -> Vec<i32> {
+        if dims.is_empty() {
+            return vec![];
+        }
+
+        let dim_n = *dims.last().unwrap();
+        let new_dims = dims.iter().skip(1).cloned().collect::<Vec<_>>();
+        let mut result = vec![];
+        let mut matched = 0;
+        for val in arr {
+            match val {
+                InitVal::List(list) => {
+                    if matched % dim_n != 0 {
+                        panic!("数组初始化元素不对齐");
+                    }
+
+                    let mut dim_fold = 1;
+                    for dim_i in new_dims.iter().rev() {
+                        if matched % dim_i != 0 {
+                            matched += dim_fold;
+                            break;
+                        } else {
+                            dim_fold *= dim_i;
+                        }
+                    }
+                    let vals = self.handle_arr_bef_compile(list, new_dims.clone(), dim_fold);
+                    result.extend(vals);
+                }
+                InitVal::Exp(exp) => {
+                    matched += 1;
+                    let val = self.calcul_bef_compile(exp.clone());
+                    result.push(val);
+                }
+            }
+        }
+
+        if dim_fold < result.len() {
+            panic!("elem_need {dim_fold} is lt result.len {}", result.len());
+        }
+
+        result.extend([0].repeat(dim_fold - result.len()));
+        result
+    }
+
+    // 平铺的数组需要还原成 aggregate, 否则 store 时 type 不一致, 由于这个递归，最外层还要再aggregate 一次
+    fn handled_arr_to_aggregate(arr: Vec<Value>, rev_dims: &Vec<usize>, function_data: &mut FunctionData) -> Vec<Value> {
+        let Some(dim) = rev_dims.get(0) else {
+            return arr;
+        };
+
+        let new_dims = &rev_dims.iter().skip(1).cloned().collect();
+        let son_aggregates = arr
+            .chunks(*dim)
+            .map(|chunk| new_value!(function_data).aggregate(chunk.to_vec()))
+            .collect();
+        Self::handled_arr_to_aggregate(son_aggregates, new_dims, function_data)
+    }
+
+    fn handled_arr_to_aggregate_bef_compile(arr: Vec<Value>, rev_dims: &Vec<usize>, program: &mut Program) -> Vec<Value> {
+        let Some(dim) = rev_dims.get(0) else {
+            return arr;
+        };
+
+        let new_dims = &rev_dims.iter().skip(1).cloned().collect();
+        let son_aggregates = arr
+            .chunks(*dim)
+            .map(|chunk| program.new_value().aggregate(chunk.to_vec()))
+            .collect();
+        Self::handled_arr_to_aggregate_bef_compile(son_aggregates, new_dims, program)
+    }
+
+    fn get_elem_ptrs(arr: Value, dims: Vec<usize>, function_data: &mut FunctionData, bb: &BasicBlock) -> Vec<Value> {
+        let Some(dim) = dims.get(0).cloned() else {
+            return vec![arr];
+        };
+        let mut arr_ptrs = vec![];
+        let new_dims = dims.into_iter().skip(1).collect::<Vec<_>>();
+        for idx in 0..dim {
+            let idx = new_value!(function_data).integer(idx as i32);
+            let get_elem = new_value!(function_data).get_elem_ptr(arr, idx);
+            let _ = add_value!(function_data, *bb, get_elem);
+            arr_ptrs.extend(Self::get_elem_ptrs(get_elem, new_dims.clone(), function_data, bb));
+        }
+        arr_ptrs
     }
 
     fn handle_block(
@@ -313,38 +474,89 @@ impl KoopaGenerator {
             loc += 1;
             // 当前基本块已经以 ret/jump/br 结尾, 后面的语句不可达, 直接丢弃
             match item {
-                BlockItem::Decl(Decl::Const(_, asgns)) => {
-                    for Asgn { ident, val } in asgns {
-                        let symbol = Symbol::Const(self.calcul_bef_compile(val.clone()));
-                        self.symbol_maps
-                            .front_mut()
-                            .unwrap()
-                            .insert(ident.clone(), symbol);
+                BlockItem::Decl(Decl::Const(tp, asgns)) => {
+                    for Asgn { ident, val , dims} in asgns {
+                        if !dims.is_empty() {
+                            let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim) as usize).collect::<Vec<_>>();
+                            let alloc = new_value!(function_data).alloc(get_arr_type(tp, &dims));
+                            self.symbol_maps.front_mut().unwrap().insert(ident.clone(), Symbol::Var(alloc));
+                            let _ = add_value!(function_data, bb, alloc);
+                            let InitVal::List(val) = val else {
+                                panic!("init an arr with a int");
+                            };
+                            let dim_fold = dims.iter().fold(1, |a, b| a*b);
+                            let arr_val; (arr_val, bb) = self.handle_arr(function_data, bb, val, dims.clone(), dim_fold);
+                            let elem_ptrs = Self::get_elem_ptrs(alloc, dims, function_data, &bb);
+                            for (ptr, val) in elem_ptrs.into_iter().zip(arr_val) {
+                                let store = new_value!(function_data).store(val, ptr);
+                                let _ = add_value!(function_data, bb, store);
+                            }
+                        } else {
+                            let InitVal::Exp(val) = val else {
+                                panic!("init an not arr with arr");
+                            };
+                            let symbol = Symbol::Const(self.calcul_bef_compile(val.clone()));
+                            self.symbol_maps
+                                .front_mut()
+                                .unwrap()
+                                .insert(ident.clone(), symbol);
+                        }
                     }
                 }
-                BlockItem::Decl(Decl::Var(_, asgns)) => {
-                    for Asgn { ident, val } in asgns {
-                        let alloc = new_value!(function_data).alloc(Type::get_i32());
-                        self.symbol_maps
-                            .front_mut()
-                            .unwrap()
-                            .insert(ident.clone(), Symbol::Var(alloc));
-                        let _ = add_value!(function_data, bb, alloc);
+                BlockItem::Decl(Decl::Var(tp, defs)) => {
+                    for VarDef { ident, dims, val } in defs {
+                        if !dims.is_empty() {
+                            let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim) as usize).collect::<Vec<_>>();
+                            let alloc = new_value!(function_data).alloc(get_arr_type(tp, &dims));
+                            self.symbol_maps.front_mut().unwrap().insert(ident.clone(), Symbol::Var(alloc));
+                            let _ = add_value!(function_data, bb, alloc);
+                            if let Some(val) = val {
+                                let InitVal::List(val) = val else {
+                                    panic!("init an arr with a int");
+                                };
+                                let dim_fold = dims.iter().fold(1, |a, b| a*b);
+                                let arr_val; (arr_val, bb) = self.handle_arr(function_data, bb, val, dims.clone(), dim_fold);
+                                let elem_ptrs = Self::get_elem_ptrs(alloc, dims, function_data, &bb);
+                                for (ptr, val) in elem_ptrs.into_iter().zip(arr_val) {
+                                    let store = new_value!(function_data).store(val, ptr);
+                                    let _ = add_value!(function_data, bb, store);
+                                }
+                            }
+                        } else {
+                            let alloc = new_value!(function_data).alloc(Type::get_i32());
+                            self.symbol_maps
+                                .front_mut()
+                                .unwrap()
+                                .insert(ident.clone(), Symbol::Var(alloc));
+                            let _ = add_value!(function_data, bb, alloc);
 
-                        let store_val;
-                        (store_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val.clone());
-                        let store = new_value!(function_data).store(store_val, alloc);
-                        let _ = add_value!(function_data, bb, store);
+                            if let Some(val) = val {
+                                let InitVal::Exp(val) = val else {
+                                    panic!("init an arr with a int");
+                                };
+                                let store_val;
+                                (store_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val);
+                                let store = new_value!(function_data).store(store_val, alloc);
+                                let _ = add_value!(function_data, bb, store);
+                            }
+                        }
                     }
                 }
-                BlockItem::Decl(Decl::UnInitVar(_, idents)) => {
-                    for ident in idents {
-                        let alloc = new_value!(function_data).alloc(Type::get_i32());
-                        self.symbol_maps
-                            .front_mut()
-                            .unwrap()
-                            .insert(ident.clone(), Symbol::Var(alloc));
-                        let _ = add_value!(function_data, bb, alloc);
+                BlockItem::Decl(Decl::UnInitVar(tp, idents)) => {
+                    for (ident, dims) in idents {
+                        if !dims.is_empty() {
+                            let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim) as usize).collect();
+                            let alloc = new_value!(function_data).alloc(get_arr_type(tp, &dims));
+                            self.symbol_maps.front_mut().unwrap().insert(ident.clone(), Symbol::Var(alloc)) ;
+                            let _ = add_value!(function_data, bb, alloc);
+                        } else {
+                            let alloc = new_value!(function_data).alloc(Type::get_i32());
+                            self.symbol_maps
+                                .front_mut()
+                                .unwrap()
+                                .insert(ident.clone(), Symbol::Var(alloc));
+                            let _ = add_value!(function_data, bb, alloc);
+                        }
                     }
                 }
                 BlockItem::Stmt(Stmt::Ret(aexp)) => {
@@ -359,14 +571,39 @@ impl KoopaGenerator {
 
                     let _ = add_value!(function_data, bb, ret);
                 }
-                BlockItem::Stmt(Stmt::Asgn(Asgn { ident, val })) => {
+                BlockItem::Stmt(Stmt::Asgn(Asgn { ident, val, dims })) => {
+                    // 数组赋值右侧只能是 AExp， 不能是 {AExp}
                     let var = self.find_symbol(&ident).unwrap().clone();
-                    if let Symbol::Var(var) = var {
-                        let aexp_val;
-                        (aexp_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val.clone());
-                        let store = new_value!(function_data).store(aexp_val, var);
+                    if !dims.is_empty() {
+                        let InitVal::Exp(val) = val else {
+                            panic!("asgn list to a declared arr");
+                        };
+                        if let Symbol::Var(var) = var {
+                            let dim = (&dims[0]).clone();
+                            let dim_val; (dim_val, bb) = self.aexp_to_koopa_insts(function_data, bb, dim);
+                            let mut get_elem = new_value!(function_data).get_elem_ptr(var, dim_val);
+                            let _ = add_value!(function_data, bb, get_elem);
+                            for dim in dims.into_iter().skip(1) {
+                                let dim_val; (dim_val, bb) = self.aexp_to_koopa_insts(function_data, bb, dim);
+                                get_elem = new_value!(function_data).get_elem_ptr(var, dim_val);
+                                let _ = add_value!(function_data, bb, get_elem);
+                            }
 
-                        let _ = add_value!(function_data, bb, store);
+                            let store_val; (store_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val);
+                            let store = new_value!(function_data).store(store_val, get_elem);
+                            let _ = add_value!(function_data, bb, store);
+                        }
+                    } else {
+                        let InitVal::Exp(val) = val else {
+                            panic!("asgn list to a int");
+                        };
+                        if let Symbol::Var(var) = var {
+                            let aexp_val;
+                            (aexp_val, bb) = self.aexp_to_koopa_insts(function_data, bb, val.clone());
+                            let store = new_value!(function_data).store(aexp_val, var);
+
+                            let _ = add_value!(function_data, bb, store);
+                        }
                     }
                 }
                 BlockItem::Stmt(Stmt::Exp(exp)) => {
@@ -567,26 +804,93 @@ impl KoopaGenerator {
             .map(|decl| {
                 match decl {
                     Decl::Const(_, asgns) => {
-                        for Asgn { ident, val } in asgns {
-                            let const_val = self.calcul_bef_compile(val.clone());
+                        for Asgn { ident, val , dims} in asgns {
+                            if !dims.is_empty() {
+                                let InitVal::List(val) = val else {
+                                    panic!("asgn int to list");
+                                };
+                                let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim.clone()) as usize).collect::<Vec<_>>();
+                                let dims_fold = dims.iter().fold(1 , |a, b| a*b);
+                                let rev_dims = dims.iter().rev().cloned().collect();
+                                let val = self.handle_arr_bef_compile(val, dims, dims_fold).into_iter().map(|val| program.new_value().integer(val)).collect(); 
+                                let val = Self::handled_arr_to_aggregate_bef_compile(val, &rev_dims, &mut program);
+                                let val = if val.len() == 1 {
+                                    val[0]
+                                } else {
+                                    program.new_value().aggregate(val)
+                                };
+                                let alloc = program.new_value().global_alloc(val);
+                                self.global_var_map
+                                    .insert(ident.clone(), Symbol::Var(alloc));
+                                program.set_value_name(alloc, Some(format!("@{ident}")));
+                            } else {
+                                let InitVal::Exp(val) = val else {
+                                    panic!("asgn list to int");
+                                };
+                                let const_val = self.calcul_bef_compile(val.clone());
 
-                            let symbol = Symbol::Const(const_val);
-                            self.global_var_map.insert(ident.clone(), symbol);
+                                let symbol = Symbol::Const(const_val);
+                                self.global_var_map.insert(ident.clone(), symbol);
+                            }
                         }
                     }
-                    Decl::Var(_, asgns) => {
-                        for Asgn { ident, val } in asgns {
-                            // 暂时不知道这玩意具体有啥，先假设能calcul然后塞成integer
-                            let num = self.calcul_bef_compile(val.clone());
-                            let val = program.new_value().integer(num);
-                            let alloc = program.new_value().global_alloc(val);
+                    Decl::Var(tp, defs) => {
+                        for VarDef { ident, dims, val } in defs {
+                            let alloc = if !dims.is_empty() {
+                                let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim.clone()) as usize).collect::<Vec<_>>();
+                                match val {
+                                    Some(InitVal::List(val)) => {
+                                        let rev_dims = dims.iter().rev().cloned().collect();
+                                        let dims_fold = dims.iter().fold(1, |a, b| a*b);
+                                        let val = self.handle_arr_bef_compile(val, dims, dims_fold)
+                                            .into_iter()
+                                            .map(|val| program.new_value().integer(val))
+                                            .collect();
+                                        let val = Self::handled_arr_to_aggregate_bef_compile(val, &rev_dims, &mut program);
+                                        let val = if val.len() == 1 {
+                                            val[0]
+                                        } else {
+                                            program.new_value().aggregate(val)
+                                        };
+                                        let alloc = program.new_value().global_alloc(val);
+                                        program.set_value_name(alloc, Some(format!("@{ident}")));
+                                        alloc
+                                    }
+                                    None => {
+                                        let zero = program.new_value().zero_init(get_arr_type(*tp, &dims));
+                                        let alloc =program.new_value().global_alloc(zero);
+                                        program.set_value_name(alloc, Some(format!("@{ident}")));
+                                        alloc
+                                    }
+                                    Some(InitVal::Exp(_)) => panic!("asgn int to list"),
+                                }
+                            } else {
+                                match val {
+                                    Some(InitVal::Exp(val)) => {
+                                        let num = self.calcul_bef_compile(val.clone());
+                                        let val = program.new_value().integer(num);
+                                        program.new_value().global_alloc(val)
+                                    }
+                                    None => {
+                                        let zero = program.new_value().zero_init(Type::get_i32());
+                                        program.new_value().global_alloc(zero)
+                                    }
+                                    Some(InitVal::List(_)) => panic!("asgn list to int"),
+                                }
+                            };
                             self.global_var_map
                                 .insert(ident.clone(), Symbol::Var(alloc));
                             program.set_value_name(alloc, Some(format!("@{ident}")));
                         }
                     }
                     Decl::UnInitVar(tp, idents) => {
-                        for ident in idents {
+                        for (ident, dims) in idents {
+                            let tp = if !dims.is_empty() {
+                                let dims = dims.into_iter().map(|dim| self.calcul_bef_compile(dim.clone()) as usize).collect();
+                                get_arr_type(*tp, &dims) 
+                            } else {
+                                (*tp).into()
+                            };
                             let zero_init = program.new_value().zero_init(tp.clone().into());
                             let alloc = program.new_value().global_alloc(zero_init);
                             self.global_var_map
@@ -658,14 +962,14 @@ mod tests {
 
     #[test]
     fn aexp_sysy_2_ast() {
-        let input = read_to_string("test/lv7/while.c").unwrap();
+        let input = read_to_string("test/lv9/arr.c").unwrap();
         let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
         println!("{:#?}", ast);
     }
 
     #[test]
     fn aexp_sysy_2_koopa() {
-        let input = read_to_string("test/lv8/10_complex.c").unwrap();
+        let input = read_to_string("test/lv9/arr.c").unwrap();
         let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
         let builder = crate::koopa::koopa_gen::KoopaGenerator::new();
         let mode = Mode::Koopa;

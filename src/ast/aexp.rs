@@ -5,6 +5,7 @@ pub enum AExp {
     AUnAry(UnAryOp, Box<AExp>),
     ABinary(ABinaryOp, Box<AExp>, Box<AExp>),
     AFunc(String, Vec<AExp>),
+    AArrElem(String, Vec<AExp>),
 }
 
 #[derive(Debug, Clone)]

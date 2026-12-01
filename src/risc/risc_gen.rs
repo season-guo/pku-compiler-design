@@ -1,10 +1,12 @@
-use std::{collections::HashMap, io::Write};
+use std::{collections::HashMap, fmt::Pointer, io::Write};
 
 use koopa::ir::{
-    BasicBlock, BinaryOp, Function, FunctionData, Program, Value, ValueKind, entities::ValueData,
+    BasicBlock, BinaryOp, Function, FunctionData, Program, Type, TypeKind, Value, ValueKind, entities::ValueData, values::GetElemPtr,
 };
 
 use crate::risc::inst::{Inst, Register};
+
+
 
 struct FunctionContext<'a> {
     function_data: &'a FunctionData,
@@ -15,6 +17,7 @@ struct FunctionContext<'a> {
 pub struct RiscVGenerator {
     pub func_name_map: HashMap<Function, String>,
     pub global_var_map: HashMap<Value, String>,
+    pub global_ty_map: HashMap<Value, Type>,
 }
 
 impl Default for RiscVGenerator {
@@ -30,6 +33,7 @@ impl RiscVGenerator {
         RiscVGenerator {
             func_name_map: HashMap::new(),
             global_var_map: HashMap::new(),
+            global_ty_map: HashMap::new(),
         }
     }
 
@@ -45,10 +49,34 @@ impl RiscVGenerator {
             .to_owned()
     }
 
+    pub fn handle_init_data(init_data: &ValueData, var_name: String, program: &Program) -> String {
+        let mut res = "".to_owned();
+        match init_data.kind() {
+            ValueKind::Aggregate(aggregate) => {
+                for val in aggregate.elems() {
+                    let val_data = program.borrow_value(*val);
+                    res += &Self::handle_init_data(&val_data, var_name.clone(), program);
+                }
+            }
+            ValueKind::Integer(num) => {
+                res += &format!(
+                    "  .word {}\n",
+                    num.value()
+                );
+            }
+            ValueKind::ZeroInit(_) => {
+                res += &format!("  .zero {}\n", init_data.ty().size());
+            }
+            _ => panic!("you mean in global alloc is {:#?}", init_data),
+        } 
+        res
+    }
+
     pub fn koopa_to_risc(mut self, program: Program, mut writer: impl Write) {
         let mut prefix = "  .data\n".to_owned();
         for var in program.inst_layout() {
             let var_data = program.borrow_value(*var);
+            self.global_ty_map.insert(*var, var_data.ty().clone());
             let var_name = var_data
                 .name()
                 .as_ref()
@@ -57,18 +85,10 @@ impl RiscVGenerator {
                 .to_owned();
             self.global_var_map.insert(*var, var_name.clone());
             if let ValueKind::GlobalAlloc(alloc) = var_data.kind() {
-                let init = alloc.init();
-                let init_data = program.borrow_value(init);
-                if let ValueKind::Integer(num) = init_data.kind() {
-                    prefix += &format!(
-                        "  .global {var_name}\n{var_name}:\n  .word {}\n",
-                        num.value()
-                    );
-                } else if let ValueKind::ZeroInit(_) = init_data.kind() {
-                    prefix += &format!("  .global {var_name}\n{var_name}:\n  .zero 4\n");
-                } else {
-                    panic!("you mean in global alloc is {:#?}", init_data);
-                }
+                let init_data = alloc.init();
+                prefix += &format!("  .global {var_name}\n{var_name}:\n");
+                let init_data = &program.borrow_value(init_data);
+                prefix += &Self::handle_init_data(init_data, var_name, &program);
             } else {
                 panic!("you mean: {:#?}", var_data);
             }
@@ -104,7 +124,13 @@ impl RiscVGenerator {
         for (_, node) in function_data.layout().bbs() {
             for (val, _) in node.insts() {
                 let val_data = function_data.dfg().value(*val);
-                if matches!(val_data.kind(), ValueKind::Alloc(_)) || !val_data.ty().is_unit() {
+                if matches!(val_data.kind(), ValueKind::Alloc(_)) {
+                    if let TypeKind::Pointer(ptr) = val_data.ty().kind() {
+                        inst_space += ptr.size() as i32;
+                    } else {
+                        inst_space += 4;
+                    }
+                } else if !val_data.ty().is_unit() {
                     inst_space += 4;
                 }
                 if let ValueKind::Call(call) = val_data.kind() {
@@ -176,9 +202,7 @@ impl RiscVGenerator {
                     .collect::<String>();
                 prefix += "\n"; // 分开koopa指令方便看
 
-                if *stack_used {
-                   stack_offset -= 4; 
-                }
+                stack_offset -= stack_used;
             }
         }
 
@@ -191,7 +215,7 @@ impl RiscVGenerator {
         val_data: &ValueData,
         can_use_x0: bool,
         other_register: Option<Register>,
-        stack_map: &mut HashMap<Value, i32>,
+        stack_map: &HashMap<Value, i32>,
         value_map: &mut HashMap<Value, Register>,
     ) -> (Vec<Inst>, Register) {
         if let ValueKind::Integer(num) = val_data.kind() {
@@ -275,9 +299,9 @@ impl RiscVGenerator {
         stack_offset: i32,
         called_func: &mut bool,
         stack_space: i32,
-    ) -> (Vec<Inst>, bool) {
+    ) -> (Vec<Inst>, i32) {
         let val_data = ctx.function_data.dfg().value(*val);
-        let mut stack_used = false;
+        let mut stack_used = 0;
         let insts = match val_data.kind() {
             ValueKind::Integer(num) => vec![Inst::Int(num.value())],
             ValueKind::Return(ret) => {
@@ -395,16 +419,31 @@ impl RiscVGenerator {
                         stack_offset,
                         &mut ctx.stack_map,
                     ));
-                    stack_used = true
+                    stack_used = 4
                 }
                 asgn_inst1
             }
-            ValueKind::Alloc(_) => vec![],
+            ValueKind::Alloc(_) => {
+                let alloc_data = ctx.function_data.dfg().value(*val);
+                if let TypeKind::Pointer(ptr) = alloc_data.ty().kind() {
+                    if let TypeKind::Array(_, _) = ptr.kind() {
+                        stack_used = ptr.size();
+                        ctx.stack_map.insert(*val, stack_offset - stack_used as i32);
+                    }
+                }
+                vec![]
+            },
             ValueKind::Load(load) => {
                 let src = load.src();
                 let mut insts = if let Some(load_offset) = ctx.stack_map.get(&src) {
+                    let src_data = ctx.function_data.dfg().value(src);
                     let load_to_rg = Inst::Lw(Register::T0, Register::SP, *load_offset);
-                    vec![load_to_rg]
+                    if let ValueKind::GetElemPtr(_) = src_data.kind() {
+                        let load_again = Inst::Lw(Register::T0, Register::T0, 0);
+                        vec![load_to_rg, load_again]
+                    } else {
+                        vec![load_to_rg]
+                    }
                 } else {
                     let global_val_name = self.global_var_map.get(&src).unwrap().to_owned();
                     let load_addr_to_rg = Inst::La(Register::T0, global_val_name);
@@ -418,7 +457,7 @@ impl RiscVGenerator {
                     stack_offset,
                     &mut ctx.stack_map,
                 ));
-                stack_used = true;
+                stack_used = 4;
                 insts
             }
             ValueKind::Store(store) => {
@@ -435,7 +474,13 @@ impl RiscVGenerator {
 
                 let dest = store.dest();
                 let insts = if let Some(offset) = ctx.stack_map.get(&dest) {
-                    vec![Inst::Sw(store_register, Register::SP, *offset)]
+                    let dest_val = ctx.function_data.dfg().value(dest);
+                    if let ValueKind::GetElemPtr(_) = dest_val.kind() {
+                        // 拿个不会被用的 T5
+                        vec![Inst::Lw(Register::T5, Register::SP, *offset), Inst::Sw(store_register, Register::T5, 0)]
+                    } else {
+                        vec![Inst::Sw(store_register, Register::SP, *offset)]
+                    }
                 } else if let Some(name) = self.global_var_map.get(&dest) {
                     let rg = if store_register == Register::T0 {
                         Register::T1
@@ -445,7 +490,7 @@ impl RiscVGenerator {
                     let label_addr_load_inst = Inst::La(rg, name.clone());
                     vec![label_addr_load_inst, Inst::Sw(store_register, rg, 0)]
                 } else {
-                    stack_used = true;
+                    stack_used = 4;
                     vec![Self::store_val_to_stack(
                         store_register,
                         dest,
@@ -499,7 +544,7 @@ impl RiscVGenerator {
                 insts.push(Inst::Call(
                     self.func_name_map.get(&call.callee()).unwrap().clone(),
                 ));
-                stack_used = true;
+                stack_used = 4;
                 insts.push(Self::store_val_to_stack(
                     Register::A0,
                     *val,
@@ -509,9 +554,49 @@ impl RiscVGenerator {
                 insts.push(Inst::Lw(Register::RA, Register::SP, stack_space - 4));
                 insts
             }
+            ValueKind::GetElemPtr(gep) => {
+                let src = gep.src();
+                let index = gep.index();
+                let index_data = ctx.function_data.dfg().value(index);
+
+                let (mut find_arr_addr, stack_offset) = if let Some(offset) = ctx.stack_map.get(&src) {
+                    let src_data = ctx.function_data.dfg().value(src);
+                    if matches!(src_data.kind(), ValueKind::GetElemPtr(_)) {
+                        (vec![Inst::Addi(Register::T0, Register::SP, *offset), Inst::Lw(Register::T0, Register::T0, 0)], stack_offset)
+                    } else {
+                        (vec![Inst::Addi(Register::T0, Register::SP, *offset)], stack_offset)
+                    }
+                } else if let Some(arr_name) = self.global_var_map.get(&src) {
+                    (vec![Inst::La(Register::T0, arr_name.clone())], stack_offset)
+                } else {
+                   panic!("to do");
+                };
+
+                let (mv_index_to_rg, rg) = self.imm_to_register(&index, &index_data, false, Some(Register::T0), &ctx.stack_map, &mut ctx.value_map);
+                if rg != Register::T1 {
+                    panic!("mv index use not T1 but {rg}");
+                }
+                // 这里假定上面用R1，需要处理，但应该不用急
+                let val_data = ctx.function_data.dfg().value(*val);
+                let size = if let TypeKind::Pointer(ptr) = val_data.ty().kind() {
+                    ptr.size()
+                } else {
+                    val_data.ty().size()
+                };
+                let mv_size_to_rg = Inst::Li(Register::T2, size as i32);
+                let get_elem_offset = Inst::Mul(Register::T1, Register::T1, Register::T2);
+                let find_elem_addr = Inst::Add(Register::T0, Register::T0, Register::T1); 
+
+                find_arr_addr.extend(mv_index_to_rg);
+                find_arr_addr.extend([mv_size_to_rg, get_elem_offset, find_elem_addr]);
+                // 然后把地址存回去
+                find_arr_addr.push(Self::store_val_to_stack(Register::T0, *val, stack_offset, &mut ctx.stack_map));
+                stack_used += 4;
+                find_arr_addr
+            }
             _ => unreachable!(),
         };
-        (insts, stack_used)
+        (insts, stack_used as i32)
     }
 }
 
@@ -521,9 +606,38 @@ mod tests {
     use std::fs::read_to_string;
     #[test]
     fn aexp_sysy_2_riscv() {
-        let input = read_to_string("test/lv8/10_complex.c").unwrap();
+        koopa::ir::Type::set_ptr_size(4);
+        let input = read_to_string("test/lv9/arr.c").unwrap();
         let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
         let mode = Mode::RiscV;
         mode.handle(KoopaGenerator::new().build_program_from_compunit(ast), None);
     }
+
+    #[test]
+    fn run_riscv() {
+        use std::process::Command;
+
+        let input = std::fs::read_to_string("test/lv9/arr.c").unwrap();
+        let ast = crate::sysy::CompUnitParser::new().parse(&input).unwrap();
+        let program = crate::koopa::koopa_gen::KoopaGenerator::new()
+            .build_program_from_compunit(ast);
+
+        // 写到宿主机的 /tmp
+        let mut asm = Vec::new();
+        crate::mode::Mode::RiscV.write(program, &mut asm);
+        std::fs::write("/tmp/t.s", &asm).unwrap();
+
+        let status = Command::new("docker")
+            .args([
+                "run", "--rm", "-v", "/tmp:/tmp", "maxxing/compiler-dev",
+                "sh", "-c",
+                "clang /tmp/t.s -c -o /tmp/t.o -target riscv32-unknown-linux-elf -march=rv32im -mabi=ilp32 && \
+                ld.lld /tmp/t.o -L/opt/lib/riscv32 -lsysy -o /tmp/t && \
+                qemu-riscv32-static /tmp/t",
+            ])
+            .status()
+            .unwrap();
+
+        println!("exit = {:?}", status.code());   // 应该等于 .out 里的值
+}
 }

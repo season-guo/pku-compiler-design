@@ -104,6 +104,11 @@ impl Register {
     }
 }
 
+// RISC-V I/S 型指令的立即数范围: 12 位有符号
+fn imm12_fits(imm: i32) -> bool {
+    (-2048..=2047).contains(&imm)
+}
+
 impl std::fmt::Display for Inst {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -122,8 +127,20 @@ impl std::fmt::Display for Inst {
             Self::Xor(rd, rs1, rs2) => format!("  xor {}, {}, {}", rd, rs1, rs2),
             Self::Seqz(rd, rs) => format!("  seqz {}, {}", rd, rs),
             Self::SNez(rd, rs) => format!("  snez {}, {}", rd, rs),
+            // lw/sw/addi 的立即数只有 12 位有符号 [-2048, 2047];
+            // 超出范围时先用 t6 把大偏移算进寄存器, 再按 0(reg) 寻址.
+            // 这是临时补丁，后面要迁出Display
+            Self::Lw(rs, rd, imm) if !imm12_fits(*imm) => {
+                format!("  li t6, {imm}\n  add t6, {rd}, t6\n  lw {rs}, 0(t6)")
+            }
             Self::Lw(rs, rd, imm) => format!("  lw {rs}, {imm}({rd})"),
+            Self::Sw(rs2, rs1, imm) if !imm12_fits(*imm) => {
+                format!("  li t6, {imm}\n  add t6, {rs1}, t6\n  sw {rs2}, 0(t6)")
+            }
             Self::Sw(rs2, rs1, imm) => format!("  sw {rs2}, {imm}({rs1})"),
+            Self::Addi(rd, rs, imm) if !imm12_fits(*imm) => {
+                format!("  li t6, {imm}\n  add {rd}, {rs}, t6")
+            }
             Self::Addi(rd, rs, imm) => format!("  addi {rd}, {rs}, {imm}"),
             Self::BNez(rs, label) => format!("  bnez {rs}, {label}"),
             Self::La(rd, label) => format!("  la {rd}, {label}"),
