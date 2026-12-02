@@ -48,13 +48,13 @@ impl RiscVGenerator {
             .to_owned()
     }
 
-    pub fn handle_init_data(init_data: &ValueData, var_name: String, program: &Program) -> String {
+    pub fn handle_init_data(init_data: &ValueData, program: &Program) -> String {
         let mut res = "".to_owned();
         match init_data.kind() {
             ValueKind::Aggregate(aggregate) => {
                 for val in aggregate.elems() {
                     let val_data = program.borrow_value(*val);
-                    res += &Self::handle_init_data(&val_data, var_name.clone(), program);
+                    res += &Self::handle_init_data(&val_data, program);
                 }
             }
             ValueKind::Integer(num) => {
@@ -84,7 +84,7 @@ impl RiscVGenerator {
                 let init_data = alloc.init();
                 prefix += &format!("  .global {var_name}\n{var_name}:\n");
                 let init_data = &program.borrow_value(init_data);
-                prefix += &Self::handle_init_data(init_data, var_name, &program);
+                prefix += &Self::handle_init_data(init_data, &program);
             } else {
                 panic!("you mean: {:#?}", var_data);
             }
@@ -148,7 +148,7 @@ impl RiscVGenerator {
             prefix += &Inst::Sw(Register::RA, Register::SP, stack_offset).to_string();
             stack_offset -= 4;
         }
-        let mut stack_map = HashMap::from_iter(
+        let stack_map = HashMap::from_iter(
             function_data
                 .params()
                 .iter()
@@ -160,16 +160,16 @@ impl RiscVGenerator {
                         .to_string();
                     stack_offset -= 4;
                     (val, stack_offset + 4)
-                }),
-        );
-        stack_map.extend(
-            function_data
-                .params()
-                .iter()
-                .skip(8)
-                .cloned()
-                .enumerate()
-                .map(|(idx, val)| (val, space_need + (idx as i32 * 4))),
+                })
+                .chain(
+                    function_data
+                        .params()
+                        .iter()
+                        .skip(8)
+                        .cloned()
+                        .enumerate()
+                        .map(|(idx, val)| (val, space_need + (idx as i32 * 4))),
+                ),
         );
 
         let mut ctx = FunctionContext {
@@ -323,24 +323,17 @@ impl RiscVGenerator {
                         }
                     })
                     .unwrap_or_else(|| Inst::Li(Register::A0, 0));
-
-                let sp_add_insts = if stack_space == 0 {
-                    vec![]
-                } else {
-                    vec![Inst::Addi(Register::SP, Register::SP, stack_space)]
-                };
-
-                let retrive_ra_insts = if *called_func {
-                    vec![Inst::Lw(Register::RA, Register::SP, stack_space - 4)]
-                } else {
-                    vec![]
-                };
-
+                
                 let mut asgn_insts = vec![asgn_inst];
-                asgn_insts.extend(sp_add_insts);
-                asgn_insts.extend(retrive_ra_insts);
-                asgn_insts.push(Inst::Ret);
+                if stack_space != 0 {
+                    asgn_insts.push(Inst::Addi(Register::SP, Register::SP, stack_space));
+                }
 
+                if *called_func {
+                    asgn_insts.push(Inst::Lw(Register::RA, Register::SP, stack_space - 4));
+                } 
+
+                asgn_insts.push(Inst::Ret);
                 asgn_insts
             }
             ValueKind::Binary(bin) => {
