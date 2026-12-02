@@ -3,9 +3,9 @@ use crate::ast::r#type::Type;
 
 #[derive(Debug, Clone)]
 pub enum Decl {
+    // Const 一定有初始化
     Const(Type, Vec<Asgn>),
     Var(Type, Vec<VarDef>),
-    UnInitVar(Type, Vec<(String, Vec<AExp>)>),
 }
 
 // 变量声明里的单个定义: 名字 + 可选维度 + 可选初值

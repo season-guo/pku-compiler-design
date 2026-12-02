@@ -7,5 +7,6 @@ edition = "2024"
 lalrpop = "0.19.7"
 
 [dependencies]
+either = "1.19.0"
 koopa = "0.0.10"
 lalrpop-util = { version = "0.19.7", features = ["lexer"] }

@@ -60,6 +60,7 @@ dependencies = [
 name = "compiler_design"
 version = "0.1.0"
 dependencies = [
+ "either",
  "koopa",
  "lalrpop",
  "lalrpop-util",
